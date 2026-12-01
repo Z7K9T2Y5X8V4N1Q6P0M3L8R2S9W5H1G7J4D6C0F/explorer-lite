@@ -5,18 +5,61 @@ pub mod shell;
 pub mod ui;
 
 use crate::core::com::ComGuard;
+use crate::shell::appearance::WindowAppearance;
 use crate::shell::browser::ShellBrowser;
 use crate::ui::window::{MainWindow, WindowHandler};
-use windows::Win32::Foundation::{HWND, RECT};
+use std::cell::RefCell;
+use std::collections::VecDeque;
+use std::rc::Rc;
+use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::UpdateWindow;
-use windows::Win32::UI::Shell::SHCreateItemFromParsingName;
-use windows::Win32::UI::WindowsAndMessaging::{GetClientRect, SW_SHOW, ShowWindow};
+use windows::Win32::UI::Shell::{IShellItem, SHCreateItemFromParsingName, SICHINT_CANONICAL};
+use windows::Win32::UI::WindowsAndMessaging::{
+    GetClientRect, PostMessageW, SW_SHOW, ShowWindow, WM_APP,
+};
 use windows::core::{Result, w};
+
+const WM_APP_EVENT: u32 = WM_APP + 3;
+
+/// High-level UI events routed to `AppController`.
+enum AppEvent {
+    ShellBrowserNavigated(IShellItem),
+}
+
+/// Lightweight single-threaded event queue that wakes the host window via `PostMessageW`.
+#[derive(Clone)]
+struct EventQueue {
+    hwnd: HWND,
+    queue: Rc<RefCell<VecDeque<AppEvent>>>,
+}
+
+impl EventQueue {
+    fn new(hwnd: HWND) -> Self {
+        Self {
+            hwnd,
+            queue: Rc::new(RefCell::new(VecDeque::new())),
+        }
+    }
+
+    fn push(&self, event: AppEvent) {
+        self.queue.borrow_mut().push_back(event);
+        unsafe {
+            let _ = PostMessageW(Some(self.hwnd), WM_APP_EVENT, WPARAM(0), LPARAM(0));
+        }
+    }
+
+    fn pop(&self) -> Option<AppEvent> {
+        self.queue.borrow_mut().pop_front()
+    }
+}
 
 /// Main application controller holding window and shell state.
 #[derive(Default)]
 pub struct AppController {
     shell_browser: Option<ShellBrowser>,
+    events: Option<EventQueue>,
+    current_folder: Option<IShellItem>,
+    appearance: WindowAppearance,
 }
 
 impl AppController {
@@ -33,19 +76,52 @@ impl AppController {
             }
         }
     }
+
+    fn is_current_folder(&self, item: &IShellItem) -> bool {
+        self.current_folder
+            .as_ref()
+            .is_some_and(|current_folder| unsafe {
+                current_folder.Compare(item, SICHINT_CANONICAL.0 as u32) == Ok(0)
+            })
+    }
+
+    fn drain_events(&mut self, hwnd: HWND) {
+        let Some(queue) = self.events.clone() else {
+            return;
+        };
+
+        while let Some(event) = queue.pop() {
+            match event {
+                AppEvent::ShellBrowserNavigated(item) => {
+                    if self.is_current_folder(&item) {
+                        continue;
+                    }
+                    self.current_folder = Some(item.clone());
+                    self.appearance.update(hwnd, &item);
+                }
+            }
+        }
+    }
 }
 
 impl WindowHandler for AppController {
     fn on_create(&mut self, hwnd: HWND) -> Result<()> {
         let mut client_rect = RECT::default();
         let _ = unsafe { GetClientRect(hwnd, &raw mut client_rect) };
+        let events = EventQueue::new(hwnd);
 
-        let shell_browser = ShellBrowser::new(hwnd, &client_rect, |_item| {})?;
+        let tx_shell_browser = events.clone();
+        let shell_browser = ShellBrowser::new(hwnd, &client_rect, move |item| {
+            tx_shell_browser.push(AppEvent::ShellBrowserNavigated(item.clone()));
+        })?;
 
         let initial_folder = unsafe { SHCreateItemFromParsingName(w!("C:\\"), None)? };
         shell_browser.browse_to_item(&initial_folder)?;
 
+        self.appearance.update(hwnd, &initial_folder);
+        self.events = Some(events);
         self.shell_browser = Some(shell_browser);
+        self.current_folder = Some(initial_folder);
         Ok(())
     }
 
@@ -58,6 +134,12 @@ impl WindowHandler for AppController {
             shell_browser.destroy();
         }
         false
+    }
+
+    fn on_app_message(&mut self, hwnd: HWND, msg: u32) {
+        if msg == WM_APP_EVENT {
+            self.drain_events(hwnd);
+        }
     }
 }
 
