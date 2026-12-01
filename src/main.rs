@@ -1,3 +1,3 @@
-//! Explorer Lite - A lightweight, modern Windows Shell explorer.
+//! Explorer Lite - A lightweight file manager for Windows.
 
 fn main() {}

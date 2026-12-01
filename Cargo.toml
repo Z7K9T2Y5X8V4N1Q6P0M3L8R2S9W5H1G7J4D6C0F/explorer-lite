@@ -6,6 +6,9 @@ license = "MIT"
 
 [dependencies]
 
+[build-dependencies]
+embed-manifest = "1.5.0"
+
 [lints.clippy]
 all = { level = "deny", priority = -1 }
 cast_lossless = "allow"
