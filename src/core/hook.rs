@@ -16,7 +16,7 @@ use windows::Win32::System::LibraryLoader::{
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::WindowsAndMessaging::{
     CWPSTRUCT, CallNextHookEx, HHOOK, HMENU, MENUITEMINFOW, MFT_OWNERDRAW, MIIM_FTYPE,
-    SetWindowsHookExW, UnhookWindowsHookEx, WH_CALLWNDPROC, WM_CREATE,
+    SM_CYFIXEDFRAME, SetWindowsHookExW, UnhookWindowsHookEx, WH_CALLWNDPROC, WM_CREATE,
 };
 use windows::core::{BOOL, Error, GUID, HRESULT, PCSTR, PCWSTR, Result, s, w};
 
@@ -49,12 +49,14 @@ type FnCoGetClassObject = unsafe extern "system" fn(
 ) -> HRESULT;
 
 type FnMenuItemInfoW = unsafe extern "system" fn(HMENU, u32, BOOL, *const MENUITEMINFOW) -> BOOL;
+type FnGetSystemMetricsForDpi = unsafe extern "system" fn(index: i32, dpi: u32) -> i32;
 
 static HOOK_NT_OPEN_SECTION: OnceLock<RawDetour> = OnceLock::new();
 static HOOK_CO_CREATE_INSTANCE: OnceLock<RawDetour> = OnceLock::new();
 static HOOK_CO_GET_CLASS_OBJECT: OnceLock<RawDetour> = OnceLock::new();
 static HOOK_SET_MENU_ITEM_INFO: OnceLock<RawDetour> = OnceLock::new();
 static HOOK_INSERT_MENU_ITEM_INFO: OnceLock<RawDetour> = OnceLock::new();
+static HOOK_GET_SYSTEM_METRICS_FOR_DPI: OnceLock<RawDetour> = OnceLock::new();
 
 /// RAII guard that installs process-wide Detour hooks and thread-level DWM hooks.
 #[derive(Debug, Default)]
@@ -72,7 +74,7 @@ impl Drop for HookGuard {
 
 impl HookGuard {
     /// Installs all platform hooks (`NtOpenSection`, `CoCreateInstance`, `CoGetClassObject`,
-    /// `SetMenuItemInfoW`, `InsertMenuItemW`, and DWM transitions).
+    /// `SetMenuItemInfoW`, `InsertMenuItemW`, `GetSystemMetricsForDpi`, and DWM transitions).
     pub fn install() -> Result<Self> {
         install_detour(
             w!("ntdll.dll"),
@@ -91,6 +93,12 @@ impl HookGuard {
             s!("InsertMenuItemW"),
             hooked_insert_menu_item_w as *const (),
             &HOOK_INSERT_MENU_ITEM_INFO,
+        )?;
+        install_detour(
+            w!("user32.dll"),
+            s!("GetSystemMetricsForDpi"),
+            hooked_get_system_metrics_for_dpi as *const (),
+            &HOOK_GET_SYSTEM_METRICS_FOR_DPI,
         )?;
         install_detour(
             w!("combase.dll"),
@@ -293,4 +301,20 @@ fn strip_owner_draw_and_forward(
     }
 
     unsafe { original(hmenu, item, by_position, lpmii) }
+}
+
+unsafe extern "system" fn hooked_get_system_metrics_for_dpi(index: i32, dpi: u32) -> i32 {
+    // Returning 0 for `SM_CYFIXEDFRAME` prevents Windows 10 1909+ ExplorerFrame from
+    // adding extra vertical padding to the address bar, restoring the compact Win7 height.
+    if index == SM_CYFIXEDFRAME.0 {
+        return 0;
+    }
+
+    if let Some(detour) = HOOK_GET_SYSTEM_METRICS_FOR_DPI.get() {
+        let original: FnGetSystemMetricsForDpi =
+            unsafe { std::mem::transmute(detour.trampoline()) };
+        return unsafe { original(index, dpi) };
+    }
+
+    0
 }

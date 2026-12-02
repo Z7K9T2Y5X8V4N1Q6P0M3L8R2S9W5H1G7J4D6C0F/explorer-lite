@@ -1,5 +1,7 @@
 //! Explorer Lite - A lightweight file manager for Windows.
 
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 pub mod core;
 pub mod shell;
 pub mod ui;
