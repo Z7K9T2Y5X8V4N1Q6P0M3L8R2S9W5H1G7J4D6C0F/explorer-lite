@@ -1,7 +1,10 @@
 [package]
 name = "explorer-lite"
-version = "0.1.3"
+version = "0.1.4"
 edition = "2024"
+description = "A lightweight, classic-style file manager for Windows"
+readme = "README.md"
+repository = "https://github.com/Z7K9T2Y5X8V4N1Q6P0M3L8R2S9W5H1G7J4D6C0F/explorer-lite"
 license = "MIT"
 
 [dependencies]

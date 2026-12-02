@@ -1,15 +1,21 @@
 //! Safe wrapper around Windows `IExplorerBrowser`.
 
-use windows::Win32::Foundation::{HWND, RECT};
+use crate::core::com::CoTaskMem;
+use windows::Win32::Foundation::{E_ABORT, HWND, RECT};
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
 use windows::Win32::UI::Shell::Common::ITEMIDLIST;
 use windows::Win32::UI::Shell::{
     EBO_ALWAYSNAVIGATE, EBO_NOBORDER, EBO_SHOWFRAMES, ExplorerBrowser, FOLDERSETTINGS, FVM_AUTO,
     FWF_NOHEADERINALLVIEWS, FWF_NOWEBVIEW, FWF_SHOWSELALWAYS, IExplorerBrowser,
     IExplorerBrowserEvents, IExplorerBrowserEvents_Impl, IShellItem, IShellView, SBSP_ABSOLUTE,
-    SHCreateItemFromIDList, SHCreateItemFromParsingName,
+    SHCreateItemFromIDList, SHCreateItemFromParsingName, SIGDN_DESKTOPABSOLUTEPARSING,
 };
 use windows::core::{PCWSTR, Ref, Result, implement, w};
+
+const CONTROL_PANEL_GUIDS: [&[u8]; 2] = [
+    b"26ee0668-a00a-44d7-9371-beb064c98683", // Control Panel (Category View)
+    b"21ec2020-3aea-1069-a2dd-08002b30309d", // All Control Panel Items
+];
 
 /// High-level wrapper managing the native `IExplorerBrowser` lifecycle.
 pub struct ShellBrowser {
@@ -45,7 +51,7 @@ impl ShellBrowser {
         unsafe {
             browser.SetOptions(EBO_SHOWFRAMES | EBO_ALWAYSNAVIGATE | EBO_NOBORDER)?;
             browser.Initialize(parent, initial_rect, Some(&raw const folder_settings))?;
-            let _ = browser.SetPropertyBag(w!("ExplorerLite.ViewState"));
+            browser.SetPropertyBag(w!("ExplorerLite.ViewState"))?;
         }
 
         let events: IExplorerBrowserEvents = BrowserEvents {
@@ -108,7 +114,13 @@ struct BrowserEvents {
 }
 
 impl IExplorerBrowserEvents_Impl for BrowserEvents_Impl {
-    fn OnNavigationPending(&self, _pidlfolder: *const ITEMIDLIST) -> Result<()> {
+    fn OnNavigationPending(&self, pidlfolder: *const ITEMIDLIST) -> Result<()> {
+        if !pidlfolder.is_null()
+            && let Ok(item) = unsafe { SHCreateItemFromIDList::<IShellItem>(pidlfolder) }
+            && is_control_panel(&item)
+        {
+            return Err(E_ABORT.into());
+        }
         Ok(())
     }
 
@@ -129,4 +141,50 @@ impl IExplorerBrowserEvents_Impl for BrowserEvents_Impl {
     fn OnNavigationFailed(&self, _pidlfolder: *const ITEMIDLIST) -> Result<()> {
         Ok(())
     }
+}
+
+fn is_control_panel(item: &IShellItem) -> bool {
+    // Query the stable parsing path (e.g. `C:\...` or `::{GUID}`) instead of a localized display name.
+    let Ok(shell_path) = (unsafe { item.GetDisplayName(SIGDN_DESKTOPABSOLUTEPARSING) }) else {
+        return false;
+    };
+    let _guard = CoTaskMem::new(shell_path.0);
+    let shell_path = unsafe { shell_path.as_wide() };
+    CONTROL_PANEL_GUIDS
+        .iter()
+        .any(|guid| contains_ascii_ignore_case(shell_path, guid))
+}
+
+/// Checks whether a UTF-16 path (`haystack`) contains an ASCII substring (`needle`),
+/// ignoring ASCII case, with zero heap allocations.
+///
+/// Why a sliding window is used instead of `==` or `to_string()`:
+///   1. Control Panel parsing paths from Windows vary in format (e.g. `::{26EE...}`,
+///      `::{26EE...}\0`, or nested `::{26EE...}\::{21EC...}`), so exact `==` won't work.
+///   2. Converting `PWSTR` -> `String` -> `lowercase` allocates twice on every navigation.
+///      Comparing `&[u16]` against ASCII `&[u8]` directly avoids all Rust heap allocations.
+///
+/// How the matching flow works (e.g. haystack = `::{26EE0668-...}`, needle = `26ee0668-...`):
+/// │
+/// ├── 1. `windows(needle.len())` cuts 36-char chunks one step at a time
+/// │    └──> If `haystack.len() < 36` (e.g. `C:\Windows`), it never enters -> returns `false`
+/// │
+/// ├── 2. `.any()` drives the sliding window from left to right
+/// │    ├──> Window 0 (`::{26EE...`): `.zip(needle)` pairs 1:1, `:` != `2` -> `.all()` returns `false`
+/// │    │    └──> `.any()` gets `false`, telling `windows` to slide right by 1 slot
+/// │    ├──> Window 1 (`:{26EE0...`), Window 2 (`{26EE06...`) -> mismatch, keep sliding right
+/// │    └──> Window 3 (`26EE0668-...`): all 36 chars fit in `u8` (`try_from`) and match `needle`
+/// │
+/// └── 3. `.all()` returns `true` when all 36 pairs pass (non-ASCII > 255 fails `try_from`)
+///      └──> `.any()` immediately short-circuits and returns `true` (Control Panel matched)
+fn contains_ascii_ignore_case(haystack: &[u16], needle: &[u8]) -> bool {
+    haystack.windows(needle.len()).any(|needle_len_wchar| {
+        needle_len_wchar
+            .iter()
+            .zip(needle)
+            .all(|(&single_wchar, &needle_byte)| {
+                u8::try_from(single_wchar)
+                    .is_ok_and(|single_byte| single_byte.eq_ignore_ascii_case(&needle_byte))
+            })
+    })
 }

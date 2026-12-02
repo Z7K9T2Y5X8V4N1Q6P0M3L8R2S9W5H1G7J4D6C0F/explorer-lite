@@ -62,6 +62,7 @@ cargo run
 
 - **In-Process Hooking Only**: All detours apply strictly to the `explorer-lite.exe` process; no global system hooks, DLL injection, or system file modifications are performed.
 - **Security Software Notice**: Because `explorer-lite` uses in-process API detours (`retour`) on Win32 system libraries, some Antivirus (AV) or EDR products may heuristically flag the binary as a false positive.
+- **Non-Affiliation**: Explorer Lite is an independent, unofficial open-source project and is not affiliated with, endorsed by, or sponsored by Microsoft Corporation. Windows and File Explorer are trademarks of Microsoft Corporation.
 
 ## License
 
