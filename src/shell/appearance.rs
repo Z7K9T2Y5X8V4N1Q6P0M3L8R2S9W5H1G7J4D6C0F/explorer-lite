@@ -3,7 +3,6 @@
 use crate::core::com::CoTaskMem;
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::Storage::FileSystem::FILE_FLAGS_AND_ATTRIBUTES;
-use windows::Win32::System::Com::CoTaskMemFree;
 use windows::Win32::UI::Shell::{
     IShellItem, SHFILEINFOW, SHGFI_FLAGS, SHGFI_ICON, SHGFI_LARGEICON, SHGFI_PIDL, SHGFI_SMALLICON,
     SHGetFileInfoW, SHGetIDListFromObject, SIGDN_FILESYSPATH, SIGDN_NORMALDISPLAY,
@@ -112,9 +111,9 @@ fn update_window_title(hwnd: HWND, item: &IShellItem) {
     };
 
     if let Ok(title) = title {
-        unsafe {
-            let _ = SetWindowTextW(hwnd, title);
-            CoTaskMemFree(Some(title.0.cast()));
+        let _guard = CoTaskMem::new(title.0);
+        if let Err(err) = unsafe { SetWindowTextW(hwnd, title) } {
+            log::warn!("SetWindowTextW failed: {err:?}");
         }
     }
 }
