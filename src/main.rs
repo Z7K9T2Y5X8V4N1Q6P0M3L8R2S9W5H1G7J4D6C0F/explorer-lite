@@ -5,6 +5,7 @@ pub mod shell;
 pub mod ui;
 
 use crate::core::com::ComGuard;
+use crate::core::hook::HookGuard;
 use crate::shell::appearance::WindowAppearance;
 use crate::shell::browser::ShellBrowser;
 use crate::shell::dialog::{AddressBar, WM_APP_LAYOUT};
@@ -254,14 +255,17 @@ impl WindowHandler for AppController {
 }
 
 fn run() -> Result<()> {
-    // 1. Initialize COM with RAII guard
+    // 1. Install process-wide classic appearance and menu hooks
+    let _hooks = HookGuard::install()?;
+
+    // 2. Initialize COM with RAII guard
     let _com = ComGuard::new()?;
 
-    // 2. Create the main application window with safe state binding
+    // 3. Create the main application window with safe state binding
     let controller = AppController::default();
     let window = MainWindow::create(controller)?;
 
-    // 3. Run the message pump
+    // 4. Run the message pump
     let _exit_code = window.run_message_loop()?;
 
     Ok(())
