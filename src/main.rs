@@ -7,6 +7,7 @@ pub mod ui;
 use crate::core::com::ComGuard;
 use crate::shell::appearance::WindowAppearance;
 use crate::shell::browser::ShellBrowser;
+use crate::shell::dialog::{AddressBar, WM_APP_LAYOUT};
 use crate::ui::window::{MainWindow, WindowHandler};
 use std::cell::RefCell;
 use std::collections::VecDeque;
@@ -15,14 +16,16 @@ use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::UpdateWindow;
 use windows::Win32::UI::Shell::{IShellItem, SHCreateItemFromParsingName, SICHINT_CANONICAL};
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetClientRect, PostMessageW, SW_SHOW, ShowWindow, WM_APP,
+    DestroyWindow, GetClientRect, PostMessageW, SW_SHOW, ShowWindow, WM_APP,
 };
 use windows::core::{Result, w};
 
+const WM_APP_START_DIALOG: u32 = WM_APP + 2;
 const WM_APP_EVENT: u32 = WM_APP + 3;
 
 /// High-level UI events routed to `AppController`.
 enum AppEvent {
+    AddressBarNavigated(IShellItem),
     ShellBrowserNavigated(IShellItem),
 }
 
@@ -57,6 +60,7 @@ impl EventQueue {
 #[derive(Default)]
 pub struct AppController {
     shell_browser: Option<ShellBrowser>,
+    address_bar: Option<Rc<AddressBar>>,
     events: Option<EventQueue>,
     current_folder: Option<IShellItem>,
     appearance: WindowAppearance,
@@ -64,12 +68,19 @@ pub struct AppController {
 
 impl AppController {
     fn layout(&self, width: i32, height: i32) {
+        let address_bar_height = if let Some(address_bar) = self.address_bar.as_ref() {
+            address_bar.resize(width);
+            address_bar.height()
+        } else {
+            0
+        };
+
         if let Some(shell_browser) = self.shell_browser.as_ref() {
             let rect = RECT {
                 left: 0,
-                top: 0,
+                top: address_bar_height,
                 right: width,
-                bottom: height,
+                bottom: height.max(address_bar_height),
             };
             if let Err(err) = shell_browser.set_rect(&rect) {
                 log::warn!("IExplorerBrowser::SetRect failed: {err:?}");
@@ -85,6 +96,46 @@ impl AppController {
             })
     }
 
+    /// Keeps the top address bar (`IFileDialog`) and bottom file view (`IExplorerBrowser`) in sync.
+    ///
+    /// Why echo suppression is needed:
+    ///   Both `IFileDialog` and `IExplorerBrowser` cannot distinguish between user-driven navigation
+    ///   and programmatic calls (`SetFolder` / `BrowseToObject`). They unconditionally fire
+    ///   `OnFolderChange` / `OnNavigationComplete` whenever a folder change finishes.
+    ///   Without suppression, they would ping-pong each other into an infinite loop:
+    ///   `AddressBar` -> `ShellBrowser` -> `AddressBar` -> `ShellBrowser`...
+    ///
+    /// The synchronization flow is split into two routes:
+    ///
+    /// Route 1: User navigates from the top address bar (typing a path / clicking breadcrumbs)
+    /// │
+    /// ├── 1. `IFileDialog` fires `OnFolderChange`
+    /// │    └──> Push `AddressBarNavigated` + post `WM_APP_EVENT`
+    /// │
+    /// ├── 2. `drain_events` handles `AddressBarNavigated` (no same-folder check, so clicking the
+    /// │    │ current breadcrumb still reloads the view like native Explorer)
+    /// │    ├──> Update `current_folder` and call `shell_browser.browse_to_item()`
+    /// │    └──> `IExplorerBrowser` finishes navigating and fires `OnNavigationComplete` (echo)
+    /// │
+    /// └── 3. Echo enters `drain_events` as `ShellBrowserNavigated`
+    ///      └──> `is_current_folder()` == true -> continue / drop (sync complete)
+    ///
+    ///
+    /// Route 2: User navigates from the bottom file view (double-clicking / tree / Back & Forward)
+    /// │
+    /// ├── 1. `IExplorerBrowser` fires `OnNavigationComplete`
+    /// │    └──> Push `ShellBrowserNavigated` + post `WM_APP_EVENT`
+    /// │
+    /// ├── 2. `drain_events` handles `ShellBrowserNavigated`
+    /// │    ├──> `is_current_folder()` == true  -> continue / drop (suppresses echo / same-folder)
+    /// │    └──> `is_current_folder()` == false -> update `current_folder` and call `address_bar.set_folder()`
+    /// │
+    /// ├── 3. `set_folder()` performs passive sync
+    /// │    ├──> Store target in `ignore_next_folder` beforehand (cleared if `SetFolder` fails)
+    /// │    └──> Call `IFileDialog::SetFolder()`, which triggers `OnFolderChange` (echo)
+    /// │
+    /// └── 4. `OnFolderChange` handles the echo
+    ///      └──> Matches & clears `ignore_next_folder` -> swallowed immediately, never queued (sync complete)
     fn drain_events(&mut self, hwnd: HWND) {
         let Some(queue) = self.events.clone() else {
             return;
@@ -92,12 +143,30 @@ impl AppController {
 
         while let Some(event) = queue.pop() {
             match event {
+                AppEvent::AddressBarNavigated(folder) => {
+                    self.current_folder = Some(folder.clone());
+                    self.appearance.update(hwnd, &folder);
+                    if let Some(shell_browser) = self.shell_browser.as_ref()
+                        &&
+                       // Trigger OnNavigationComplete event.
+                        let Err(err) = shell_browser.browse_to_item(&folder)
+                    {
+                        log::warn!("IExplorerBrowser::BrowseToObject failed: {err:?}");
+                    }
+                }
                 AppEvent::ShellBrowserNavigated(item) => {
                     if self.is_current_folder(&item) {
                         continue;
                     }
                     self.current_folder = Some(item.clone());
                     self.appearance.update(hwnd, &item);
+                    if let Some(address_bar) = self.address_bar.as_ref()
+                        &&
+                        // Trigger OnFolderChange event.
+                        let Err(err) = address_bar.set_folder(&item)
+                    {
+                        log::warn!("IFileDialog::SetFolder failed: {err:?}");
+                    }
                 }
             }
         }
@@ -106,8 +175,7 @@ impl AppController {
 
 impl WindowHandler for AppController {
     fn on_create(&mut self, hwnd: HWND) -> Result<()> {
-        let mut client_rect = RECT::default();
-        let _ = unsafe { GetClientRect(hwnd, &raw mut client_rect) };
+        let client_rect = RECT::default();
         let events = EventQueue::new(hwnd);
 
         let tx_shell_browser = events.clone();
@@ -118,10 +186,25 @@ impl WindowHandler for AppController {
         let initial_folder = unsafe { SHCreateItemFromParsingName(w!("C:\\"), None)? };
         shell_browser.browse_to_item(&initial_folder)?;
 
+        let tx_address_bar = events.clone();
+        let address_bar = Rc::new(AddressBar::new(
+            hwnd,
+            &initial_folder,
+            move |folder: &IShellItem| {
+                tx_address_bar.push(AppEvent::AddressBarNavigated(folder.clone()));
+            },
+        )?);
+
         self.appearance.update(hwnd, &initial_folder);
         self.events = Some(events);
         self.shell_browser = Some(shell_browser);
+        self.address_bar = Some(address_bar);
         self.current_folder = Some(initial_folder);
+
+        unsafe {
+            let _ = PostMessageW(Some(hwnd), WM_APP_START_DIALOG, WPARAM(0), LPARAM(0));
+        }
+
         Ok(())
     }
 
@@ -130,16 +213,43 @@ impl WindowHandler for AppController {
     }
 
     fn on_close(&mut self, _hwnd: HWND) -> bool {
-        if let Some(mut shell_browser) = self.shell_browser.take() {
-            shell_browser.destroy();
-        }
-        false
+        self.address_bar.as_ref().is_some_and(|bar| bar.close())
     }
 
     fn on_app_message(&mut self, hwnd: HWND, msg: u32) {
-        if msg == WM_APP_EVENT {
-            self.drain_events(hwnd);
+        match msg {
+            WM_APP_START_DIALOG => {
+                if let Some(address_bar) = self.address_bar.clone() {
+                    address_bar.show();
+                }
+                self.address_bar.take();
+                if let Some(mut shell_browser) = self.shell_browser.take() {
+                    shell_browser.destroy();
+                }
+                unsafe {
+                    let _ = DestroyWindow(hwnd);
+                }
+            }
+            WM_APP_LAYOUT => {
+                let mut rect = RECT::default();
+                if unsafe { GetClientRect(hwnd, &raw mut rect) }.is_ok() {
+                    self.layout(rect.right - rect.left, rect.bottom - rect.top);
+                }
+
+                unsafe {
+                    let _ = ShowWindow(hwnd, SW_SHOW);
+                    let _ = UpdateWindow(hwnd);
+                }
+            }
+            WM_APP_EVENT => {
+                self.drain_events(hwnd);
+            }
+            _ => {}
         }
+    }
+
+    fn on_destroy(&mut self, _hwnd: HWND) {
+        self.address_bar.take();
     }
 }
 
@@ -150,11 +260,6 @@ fn run() -> Result<()> {
     // 2. Create the main application window with safe state binding
     let controller = AppController::default();
     let window = MainWindow::create(controller)?;
-
-    unsafe {
-        let _ = ShowWindow(window.hwnd(), SW_SHOW);
-        let _ = UpdateWindow(window.hwnd());
-    }
 
     // 3. Run the message pump
     let _exit_code = window.run_message_loop()?;

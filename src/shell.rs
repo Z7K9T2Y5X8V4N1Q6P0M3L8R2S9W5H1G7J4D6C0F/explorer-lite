@@ -2,3 +2,4 @@
 
 pub mod appearance;
 pub mod browser;
+pub mod dialog;
