@@ -45,7 +45,7 @@ pub struct MainWindow<H: WindowHandler> {
 }
 
 impl<H: WindowHandler + 'static> MainWindow<H> {
-    /// Creates and displays a new top-level window bound to the provided handler.
+    /// Creates a new (initially hidden) top-level window bound to the provided handler.
     pub fn create(handler: H) -> Result<Self> {
         let instance = unsafe { GetModuleHandleW(None)? };
         let hinstance = HINSTANCE(instance.0);
@@ -91,6 +91,9 @@ impl<H: WindowHandler + 'static> MainWindow<H> {
             let _ = AdjustWindowRectEx(&raw mut rect, style, false, ex_style);
         }
 
+        // Pin the handler on the heap so its memory address stays stable, then pass its
+        // raw pointer to CreateWindowExW via lpCreateParams. It will be picked up inside
+        // WM_CREATE and bound to GWLP_USERDATA so the wnd_proc can access it on every message.
         let mut boxed_handler = Box::new(handler);
         let handler_ptr = &raw mut *boxed_handler;
 
@@ -113,6 +116,8 @@ impl<H: WindowHandler + 'static> MainWindow<H> {
 
         Ok(Self {
             hwnd,
+            // Stores the handler right on ourselves so it lives and dies together with
+            // MainWindow—Rust handles all the cleanup for us.
             _handler: boxed_handler,
         })
     }
@@ -151,6 +156,9 @@ impl<H: WindowHandler + 'static> MainWindow<H> {
                 && let Err(err) = handler.on_create(hwnd)
             {
                 log::error!("Failed to initialize window in WM_CREATE: {err:?}");
+                // Returning -1 tells Windows to abort window creation; the system will
+                // automatically destroy the half-baked window and make CreateWindowExW return NULL.
+                // REF: https://learn.microsoft.com/en-us/windows/win32/winmsg/wm-create#return-value
                 return LRESULT(-1);
             }
             return LRESULT(0);

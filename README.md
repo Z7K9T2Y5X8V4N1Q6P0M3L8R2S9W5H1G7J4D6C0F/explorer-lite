@@ -5,7 +5,7 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg?style=flat-square)](LICENSE)
 [![Platform](https://img.shields.io/badge/Platform-Windows-0078D6?style=flat-square&logo=windows)](https://microsoft.com)
 
-**A lightweight, classic-style file manager for Windows.**
+**Just a lite file manager for Windows.**
 
 Combines native Windows Shell components with in-process Win32 API detours to restore a fast, zero-bloat, Win32 Classic browsing experience on Windows 10+ —without modifying system files or registry themes.
 

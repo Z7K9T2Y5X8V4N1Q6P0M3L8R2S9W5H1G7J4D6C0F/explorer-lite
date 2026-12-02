@@ -1,4 +1,4 @@
-//! Explorer Lite - A lightweight file manager for Windows.
+//! Explorer Lite - Lightweight file manager with a Windows Classic look.
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
@@ -216,9 +216,41 @@ impl WindowHandler for AppController {
     }
 
     fn on_close(&mut self, _hwnd: HWND) -> bool {
-        self.address_bar.as_ref().is_some_and(|bar| bar.close())
+        self.address_bar
+            .as_ref()
+            .is_some_and(|address_bar| address_bar.close())
     }
 
+    /// Lifecycle of the embedded `IFileOpenDialog`:
+    ///
+    /// Startup: Why the host window stays hidden until `WM_APP_LAYOUT`
+    /// │
+    /// ├── 1. `on_create` creates `ShellBrowser` & `AddressBar` (host window is still hidden)
+    /// │    └──> Posts `WM_APP_START_DIALOG`
+    /// │
+    /// ├── 2. `WM_APP_START_DIALOG` calls `address_bar.show()`
+    /// │    └──> Blocks here inside `IFileOpenDialog`'s own message loop until the app closes
+    /// │
+    /// ├── 3. First `OnFolderChange` fires inside `show()` (dialog exists, not on screen yet)
+    /// │    └──> Turns dialog into `WS_CHILD`, embeds it into the hidden host, posts `WM_APP_LAYOUT`
+    /// │
+    /// └── 4. `WM_APP_LAYOUT` lays out both the address bar and file view
+    ///      └──> Calls `ShowWindow(SW_SHOW)` to reveal the finished window with no startup jump
+    ///
+    ///
+    /// Shutdown: Why closing goes through `WM_APP_START_DIALOG` instead of destroying right away
+    /// │
+    /// ├── 1. User clicks Close (`X`) -> `on_close` catches `WM_CLOSE` (doesn't destroy host yet)
+    /// │    └──> Calls `address_bar.close()`, which sends `IDCANCEL` to the dialog
+    /// │
+    /// ├── 2. `IFileOpenDialog` unblocks!
+    /// │    └──> `address_bar.show()` finishes, execution moves to the very next lines
+    /// │
+    /// ├── 3. The lines right below `show()` clean up in order:
+    /// │    └──> Drops `address_bar` -> destroys `shell_browser` -> calls `DestroyWindow(hwnd)`
+    /// │
+    /// └── 4. `WM_DESTROY` fires
+    ///      └──> `on_destroy` -> `MainWindow` posts `PostQuitMessage(0)` -> exit
     fn on_app_message(&mut self, hwnd: HWND, msg: u32) {
         match msg {
             WM_APP_START_DIALOG => {
@@ -226,9 +258,11 @@ impl WindowHandler for AppController {
                     address_bar.show();
                 }
                 self.address_bar.take();
+
                 if let Some(mut shell_browser) = self.shell_browser.take() {
                     shell_browser.destroy();
                 }
+
                 unsafe {
                     let _ = DestroyWindow(hwnd);
                 }
@@ -252,6 +286,8 @@ impl WindowHandler for AppController {
     }
 
     fn on_destroy(&mut self, _hwnd: HWND) {
+        // Fallback cleanup: under normal exit, WM_APP_START_DIALOG already took the address bar.
+        // This is just a safety net in case the window gets forcefully killed from outside.
         self.address_bar.take();
     }
 }

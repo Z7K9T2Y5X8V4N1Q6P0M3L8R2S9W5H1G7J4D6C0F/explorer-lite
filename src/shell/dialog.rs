@@ -3,7 +3,7 @@
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use windows::Win32::Foundation::{E_NOTIMPL, HWND, LPARAM, LRESULT, RECT, WPARAM};
-use windows::Win32::Graphics::Gdi::{CreateRectRgn, SetWindowRgn};
+use windows::Win32::Graphics::Gdi::{CreateRectRgn, DeleteObject, SetWindowRgn};
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
 use windows::Win32::System::Ole::IOleWindow;
 use windows::Win32::UI::Controls::{NMHDR, RBN_HEIGHTCHANGE};
@@ -112,8 +112,12 @@ impl AddressBar {
     /// Resizes the embedded dialog to match the host width.
     pub fn resize(&self, width: i32) {
         let hwnd = self.hwnd();
+        // The top address bar's height doesn't change with the host window's height;
+        // only check width to avoid redundant relayouts when stretching vertically.
         if !hwnd.0.is_null() && self.last_width.replace(width) != width {
             unsafe {
+                // Passing 0 for height is just to trigger WM_WINDOWPOSCHANGING once;
+                // the actual size will be forcefully overwritten in the subclass proc.
                 let _ = MoveWindow(hwnd, 0, 0, width, 0, false);
             }
         }
@@ -173,17 +177,40 @@ fn measure_rebar_height(rebar: HWND) -> i32 {
     0
 }
 
+/// Walks through all controls inside `parent` to find the first one whose class name
+/// matches `target` (e.g. `"ReBarWindow32"`, ignoring upper/lower case).
+///
+/// How the search works:
+/// │
+/// ├── 1. Grab the first child of `parent` (`GW_CHILD`)
+/// │    └──> No children inside? `GW_CHILD` gives `HWND(0)` -> `while` skips -> `return None`
+/// │
+/// ├── 2. Check if this child's class name matches `target`
+/// │    ├──> Match! -> `return Some(child)` right away
+/// │    └──> No match -> dig down into this child's own children (`find_child_by_class(child, target)`)
+/// │         ├──> Found inside -> pass `Some(found)` all the way back up
+/// │         └──> Hit bottom with nothing found (returns `None`) -> move on to step 3
+/// │
+/// ├── 3. Jump to the next sibling at the same level (`GW_HWNDNEXT`) and repeat step 2
+/// │
+/// └── 4. All siblings checked (`GW_HWNDNEXT` gives `HWND(0)`)
+///      └──> `while` loop exits -> falls through to `return None` (completely done)
+///
+/// NOTE: Compares each `u16` char directly with `target`'s ASCII bytes (`<= 0x7F` makes sure
+/// non-ASCII chars don't falsely match) so we don't have to create a `String` for every control.
 fn find_child_by_class(parent: HWND, target: &str) -> Option<HWND> {
     let mut child = unsafe { GetWindow(parent, GW_CHILD).unwrap_or_default() };
     while !child.0.is_null() {
         let mut buf = [0u16; 256];
         let len = unsafe { GetClassNameW(child, &mut buf) };
-        let name = &buf[..len as usize];
-        if name.len() == target.len()
-            && name
+        let class_name = &buf[..len as usize];
+        if class_name.len() == target.len()
+            && class_name
                 .iter()
                 .zip(target.bytes())
-                .all(|(&a, b)| a <= 0x7F && (a as u8).eq_ignore_ascii_case(&b))
+                .all(|(&class_name, target)| {
+                    class_name <= 0x7F && (class_name as u8).eq_ignore_ascii_case(&target)
+                })
         {
             return Some(child);
         }
@@ -207,6 +234,8 @@ impl SubclassState {
     fn ensure_rebar(&mut self, dlg_hwnd: HWND) -> Option<(HWND, HWND)> {
         if self.rebar_hwnd.0.is_null() {
             let rebar = find_child_by_class(dlg_hwnd, "ReBarWindow32")?;
+            // Find the container right under dlg_hwnd that holds the rebar,
+            // so we don't accidentally hide it along with the other controls.
             let mut top = rebar;
             while let Ok(parent) = unsafe { GetParent(top) } {
                 if parent == dlg_hwnd || parent.0.is_null() {
@@ -232,8 +261,20 @@ fn isolate_rebar_only(dlg_hwnd: HWND, state: &mut SubclassState) {
     // Only update the clip region when the ReBar height actually changes.
     if bar_height > 0 && bar_height != state.last_rgn_height {
         state.last_rgn_height = bar_height;
-        let rgn = unsafe { CreateRectRgn(0, 0, 32767, bar_height) };
-        unsafe { SetWindowRgn(dlg_hwnd, Some(rgn), false) };
+        // "After a successful call to SetWindowRgn, the system owns the region specified
+        // by the region handle hRgn. ... In particular, do not delete this region handle."
+        // Use i16::MAX as width so horizontal resizes don't need a new region;
+        // only delete `rgn` manually if SetWindowRgn fails.
+        // REF: https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-setwindowrgn
+        let rgn = unsafe { CreateRectRgn(0, 0, i16::MAX as i32, bar_height) };
+        if !rgn.is_invalid() {
+            let ok = unsafe { SetWindowRgn(dlg_hwnd, Some(rgn), false) };
+            if ok == 0 {
+                unsafe {
+                    let _ = DeleteObject(rgn.into());
+                }
+            }
+        }
     }
 
     let Some((_, top)) = state.ensure_rebar(dlg_hwnd) else {
@@ -276,6 +317,9 @@ impl IFileDialogEvents_Impl for DialogEvents_Impl {
         let dialog = pfd.ok().expect("OnFolderChange received null IFileDialog");
 
         let mut first_attach = false;
+        // IFileDialogEvents has no "OnCreate" callback; the first OnFolderChange is the earliest
+        // point where the dialog HWND exists but isn't shown yet. Grab it via IOleWindow, turn it
+        // into a WS_CHILD, and stuff it into the host before it can flash on screen.
         if self.dlg_hwnd.get().0.is_null()
             && let Ok(ole_win) = dialog.cast::<IOleWindow>()
             && let Ok(dlg_hwnd) = unsafe { ole_win.GetWindow() }
@@ -301,6 +345,9 @@ impl IFileDialogEvents_Impl for DialogEvents_Impl {
                 ex_style & !(WS_EX_DLGMODALFRAME.0 | WS_EX_WINDOWEDGE.0 | WS_EX_CLIENTEDGE.0);
             unsafe { SetWindowLongW(dlg_hwnd, GWL_EXSTYLE, new_ex_style as i32) };
 
+            // Unlike MainWindow, there's no parent struct to tie this to!
+            // So we're forced to use Box::into_raw to strip away Rust's auto-cleanup,
+            // hand the raw pointer over to Windows, and clean it up ourselves in WM_NCDESTROY.
             let state = Box::into_raw(Box::new(SubclassState {
                 host_hwnd: self.host_hwnd,
                 rebar_hwnd: HWND::default(),
@@ -376,6 +423,9 @@ unsafe extern "system" fn frozen_child_proc(
     _dw_ref_data: usize,
 ) -> LRESULT {
     match msg {
+        // Force-freeze all dialog child controls except the address bar (file list, bottom buttons, etc.):
+        // the dialog keeps trying to show and resize them when switching folders,
+        // so intercept them right here to keep them hidden forever.
         WM_WINDOWPOSCHANGING => {
             let wp = unsafe { &mut *(lparam.0 as *mut WINDOWPOS) };
             wp.flags = (wp.flags & !SWP_SHOWWINDOW)
@@ -412,8 +462,14 @@ unsafe extern "system" fn dlg_subclass_proc(
                     wp.x = 0;
                     wp.y = 0;
                     wp.cx = rect.right - rect.left;
+                    // Intentionally give it a full 500 logical pixels of height to coax the system dialog
+                    // into laying out the top ReBar address bar properly; the extra bottom half gets
+                    // clipped away in WM_WINDOWPOSCHANGED with SetWindowRgn.
                     wp.cy = 500 * window_dpi(host_hwnd) / 96;
+                    // Push it to the very bottom of the host's child controls so it doesn't cover the host's own UI.
                     wp.hwndInsertAfter = HWND_BOTTOM;
+                    // Clear the no-move / no-size / no-zorder flags so we take over everything—
+                    // even on SW_SHOW or when the dialog tries to move around on its own.
                     wp.flags &= !(SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER);
                 }
             }
