@@ -1,8 +1,8 @@
 [package]
 name = "explorer-lite"
-version = "0.1.4"
+version = "0.1.5"
 edition = "2024"
-description = "A lightweight, classic-style file manager for Windows"
+description = "\"Native\" file manager for Windows"
 readme = "README.md"
 repository = "https://github.com/Z7K9T2Y5X8V4N1Q6P0M3L8R2S9W5H1G7J4D6C0F/explorer-lite"
 license = "MIT"
@@ -23,9 +23,14 @@ features = [
   "Win32_Security",
   "Win32_Storage_FileSystem",
   "Win32_System_Com",
+  "Win32_System_Diagnostics_Debug",
   "Win32_System_LibraryLoader",
+  "Win32_System_Memory",
   "Win32_System_Ole",
+  "Win32_System_SystemInformation",
+  "Win32_System_SystemServices",
   "Win32_System_Threading",
+  "Win32_System_WindowsProgramming",
   "Win32_UI_Controls",
   "Win32_UI_HiDpi",
   "Win32_UI_Input_KeyboardAndMouse",

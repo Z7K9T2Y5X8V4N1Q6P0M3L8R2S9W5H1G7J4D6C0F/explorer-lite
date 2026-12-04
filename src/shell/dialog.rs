@@ -118,7 +118,7 @@ impl AddressBar {
             unsafe {
                 // Passing 0 for height is just to trigger WM_WINDOWPOSCHANGING once;
                 // the actual size will be forcefully overwritten in the subclass proc.
-                let _ = MoveWindow(hwnd, 0, 0, width, 0, false);
+                let _ = MoveWindow(hwnd, 0, 0, 0, 0, false);
             }
         }
     }

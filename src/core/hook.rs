@@ -1,5 +1,6 @@
 //! Process-level Detour hooks for enforcing classic Win32 appearance and menus.
 
+use crate::core::iat;
 use core::slice;
 use retour::RawDetour;
 use std::ffi::c_void;
@@ -56,7 +57,8 @@ static HOOK_CO_CREATE_INSTANCE: OnceLock<RawDetour> = OnceLock::new();
 static HOOK_CO_GET_CLASS_OBJECT: OnceLock<RawDetour> = OnceLock::new();
 static HOOK_SET_MENU_ITEM_INFO: OnceLock<RawDetour> = OnceLock::new();
 static HOOK_INSERT_MENU_ITEM_INFO: OnceLock<RawDetour> = OnceLock::new();
-static HOOK_GET_SYSTEM_METRICS_FOR_DPI: OnceLock<RawDetour> = OnceLock::new();
+
+static ORIG_GET_SYSTEM_METRICS_FOR_DPI: OnceLock<FnGetSystemMetricsForDpi> = OnceLock::new();
 
 /// RAII guard that installs process-wide Detour hooks and thread-level DWM hooks.
 #[derive(Debug, Default)]
@@ -94,12 +96,7 @@ impl HookGuard {
             hooked_insert_menu_item_w as *const (),
             &HOOK_INSERT_MENU_ITEM_INFO,
         )?;
-        install_detour(
-            w!("user32.dll"),
-            s!("GetSystemMetricsForDpi"),
-            hooked_get_system_metrics_for_dpi as *const (),
-            &HOOK_GET_SYSTEM_METRICS_FOR_DPI,
-        )?;
+        install_explorer_frame_metrics_iat_hook()?;
         install_detour(
             w!("combase.dll"),
             s!("CoCreateInstance"),
@@ -303,16 +300,38 @@ fn strip_owner_draw_and_forward(
     unsafe { original(hmenu, item, by_position, lpmii) }
 }
 
+fn install_explorer_frame_metrics_iat_hook() -> Result<()> {
+    if ORIG_GET_SYSTEM_METRICS_FOR_DPI.get().is_none() {
+        let user32 = ensure_module_loaded(w!("user32.dll"))?;
+        let proc_addr = unsafe { GetProcAddress(user32, s!("GetSystemMetricsForDpi")) }
+            .ok_or_else(Error::from_thread)?;
+        let original: FnGetSystemMetricsForDpi = unsafe { std::mem::transmute(proc_addr) };
+        ORIG_GET_SYSTEM_METRICS_FOR_DPI.set(original).map_err(|_| {
+            Error::new(
+                E_FAIL,
+                "ORIG_GET_SYSTEM_METRICS_FOR_DPI already initialized",
+            )
+        })?;
+    }
+
+    let explorer_frame = ensure_module_loaded(w!("ExplorerFrame.dll"))?;
+    let patched = iat::patch_import_by_name(
+        explorer_frame,
+        c"GetSystemMetricsForDpi",
+        hooked_get_system_metrics_for_dpi as *const (),
+    )?;
+    log::debug!("Patched {patched} ExplorerFrame.dll IAT entry(s) for GetSystemMetricsForDpi");
+    Ok(())
+}
+
 unsafe extern "system" fn hooked_get_system_metrics_for_dpi(index: i32, dpi: u32) -> i32 {
     // Returning 0 for `SM_CYFIXEDFRAME` prevents Windows 10 1909+ ExplorerFrame from
-    // adding extra vertical padding to the address bar, restoring the compact Win7 height.
+    // adding extra vertical padding to the address bar, restoring the compact Windows 7 height.
     if index == SM_CYFIXEDFRAME.0 {
         return 0;
     }
 
-    if let Some(detour) = HOOK_GET_SYSTEM_METRICS_FOR_DPI.get() {
-        let original: FnGetSystemMetricsForDpi =
-            unsafe { std::mem::transmute(detour.trampoline()) };
+    if let Some(&original) = ORIG_GET_SYSTEM_METRICS_FOR_DPI.get() {
         return unsafe { original(index, dpi) };
     }
 

@@ -1,4 +1,4 @@
-//! Explorer Lite - Lightweight file manager with a Windows Classic look.
+//! Explorer Lite
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
@@ -268,6 +268,9 @@ impl WindowHandler for AppController {
                 }
             }
             WM_APP_LAYOUT => {
+                // Layout controls while the window is still hidden.
+                // Do NOT remove this: even though ShowWindow triggers a WM_SIZE anyway,
+                // doing it early here prevents the UI from visibly flashing on startup!
                 let mut rect = RECT::default();
                 if unsafe { GetClientRect(hwnd, &raw mut rect) }.is_ok() {
                     self.layout(rect.right - rect.left, rect.bottom - rect.top);
