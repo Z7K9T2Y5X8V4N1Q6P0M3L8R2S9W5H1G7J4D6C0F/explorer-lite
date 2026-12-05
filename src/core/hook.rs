@@ -300,6 +300,17 @@ fn strip_owner_draw_and_forward(
     unsafe { original(hmenu, item, by_position, lpmii) }
 }
 
+/// Hooks `GetSystemMetricsForDpi` ONLY inside `ExplorerFrame.dll` to shrink the bloated address bar.
+///
+/// Why do this?
+///   Since Windows 10 1909, `ExplorerFrame.dll` asks for `SM_CYFIXEDFRAME` to add extra top/bottom
+///   padding to the address bar. We lie and return `0` ONLY to `ExplorerFrame.dll` to restore the
+///   compact Win7 height, while forwarding all other queries to the real Windows API.
+///
+/// Steps:
+/// ├── 1. Look up and save the real `user32!GetSystemMetricsForDpi` address via `GetProcAddress`
+/// │      (our fallback so non-border queries still work normally).
+/// └── 2. Patch `ExplorerFrame.dll`'s IAT phonebook to point to `hooked_get_system_metrics_for_dpi`.
 fn install_explorer_frame_metrics_iat_hook() -> Result<()> {
     if ORIG_GET_SYSTEM_METRICS_FOR_DPI.get().is_none() {
         let user32 = ensure_module_loaded(w!("user32.dll"))?;
