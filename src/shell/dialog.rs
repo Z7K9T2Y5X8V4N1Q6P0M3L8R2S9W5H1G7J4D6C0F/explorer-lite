@@ -116,7 +116,7 @@ impl AddressBar {
         // only check width to avoid redundant relayouts when stretching vertically.
         if !hwnd.0.is_null() && self.last_width.replace(width) != width {
             unsafe {
-                // Passing 0 for height is just to trigger WM_WINDOWPOSCHANGING once;
+                // Passing 0 for width and height is just to trigger WM_WINDOWPOSCHANGING once;
                 // the actual size will be forcefully overwritten in the subclass proc.
                 let _ = MoveWindow(hwnd, 0, 0, 0, 0, false);
             }
