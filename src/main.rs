@@ -10,7 +10,7 @@ use crate::core::com::ComGuard;
 use crate::core::hook::HookGuard;
 use crate::shell::appearance::WindowAppearance;
 use crate::shell::browser::ShellBrowser;
-use crate::shell::dialog::{AddressBar, WM_APP_LAYOUT};
+use crate::shell::dialog::{AddressBar, WM_APP_LAYOUT, WM_APP_REFRESH};
 use crate::ui::window::{MainWindow, WindowHandler};
 use std::cell::RefCell;
 use std::collections::VecDeque;
@@ -283,6 +283,13 @@ impl WindowHandler for AppController {
             }
             WM_APP_EVENT => {
                 self.drain_events(hwnd);
+            }
+            WM_APP_REFRESH => {
+                if let Some(shell_browser) = self.shell_browser.as_ref()
+                    && let Err(err) = shell_browser.refresh()
+                {
+                    log::warn!("IShellView::Refresh failed: {err:?}");
+                }
             }
             _ => {}
         }

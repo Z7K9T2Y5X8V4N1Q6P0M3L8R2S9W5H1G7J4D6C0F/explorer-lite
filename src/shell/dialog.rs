@@ -16,21 +16,28 @@ use windows::Win32::UI::Shell::{
     SICHINT_CANONICAL, SetWindowSubclass,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    GW_CHILD, GW_HWNDNEXT, GWL_EXSTYLE, GWL_STYLE, GetClassNameW, GetClientRect, GetParent,
-    GetWindow, GetWindowLongW, GetWindowRect, HWND_BOTTOM, IDCANCEL, IsWindowVisible, MoveWindow,
-    PostMessageW, SW_HIDE, SWP_HIDEWINDOW, SWP_NOMOVE, SWP_NOREDRAW, SWP_NOSIZE, SWP_NOZORDER,
-    SWP_SHOWWINDOW, SendMessageW, SetParent, SetWindowLongW, ShowWindow, WINDOWPOS, WM_APP,
-    WM_COMMAND, WM_NCDESTROY, WM_NOTIFY, WM_SIZE, WM_WINDOWPOSCHANGED, WM_WINDOWPOSCHANGING,
-    WS_CAPTION, WS_CHILD, WS_CLIPSIBLINGS, WS_EX_CLIENTEDGE, WS_EX_DLGMODALFRAME, WS_EX_WINDOWEDGE,
-    WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU, WS_THICKFRAME, WS_VISIBLE,
+    BN_CLICKED, GW_CHILD, GW_HWNDNEXT, GWL_EXSTYLE, GWL_STYLE, GetClassNameW, GetClientRect,
+    GetParent, GetWindow, GetWindowLongW, GetWindowRect, HWND_BOTTOM, IDCANCEL, IsWindowVisible,
+    MoveWindow, PostMessageW, SW_HIDE, SWP_HIDEWINDOW, SWP_NOMOVE, SWP_NOREDRAW, SWP_NOSIZE,
+    SWP_NOZORDER, SWP_SHOWWINDOW, SendMessageW, SetParent, SetWindowLongW, ShowWindow, WINDOWPOS,
+    WM_APP, WM_COMMAND, WM_NCDESTROY, WM_NOTIFY, WM_SIZE, WM_WINDOWPOSCHANGED,
+    WM_WINDOWPOSCHANGING, WS_CAPTION, WS_CHILD, WS_CLIPSIBLINGS, WS_EX_CLIENTEDGE,
+    WS_EX_DLGMODALFRAME, WS_EX_WINDOWEDGE, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU,
+    WS_THICKFRAME, WS_VISIBLE,
 };
 use windows::core::{Interface, Ref, Result, implement};
 
 const SUBCLASS_ID: usize = 1;
 const FROZEN_CHILD_SUBCLASS_ID: usize = 2;
+const ADDRESS_BAND_SUBCLASS_ID: usize = 3;
+
+// Undocumented internal command ID emitted by `ExplorerFrame`'s `Address Band Root` toolbar for the Refresh button.
+const CMD_ADDRESS_BAR_REFRESH: u16 = 0x0066;
 
 /// Custom message sent to the host window when the address bar needs a layout update.
 pub const WM_APP_LAYOUT: u32 = WM_APP + 1;
+/// Custom message sent to the host window when the user clicks the address bar refresh button.
+pub const WM_APP_REFRESH: u32 = WM_APP + 4;
 
 /// Wraps an embedded `IFileOpenDialog` clipped down to its top `ReBarWindow32`.
 pub struct AddressBar {
@@ -227,11 +234,52 @@ struct SubclassState {
     host_hwnd: HWND,
     rebar_hwnd: HWND,
     top_hwnd: HWND,
+    address_band_subclassed: bool,
     last_rgn_height: i32,
 }
 
 impl SubclassState {
-    fn ensure_rebar(&mut self, dlg_hwnd: HWND) -> Option<(HWND, HWND)> {
+    /// Locates, hooks, and caches the `ReBarWindow32` address bar inside `dlg_hwnd`.
+    ///
+    /// # The Nesting Layout
+    /// Common File Dialog controls are deeply nested:
+    ///
+    /// `dlg_hwnd` (Root Dialog Window)
+    /// │
+    /// ├── [`top_hwnd`] (Immediate child under `dlg_hwnd`) <── KEPT VISIBLE (Whitelisted)
+    /// │     └── ...
+    /// │           └── [`rebar_hwnd`] (`ReBarWindow32`) <── Actual address bar
+    /// │                 └── Address Band Root (Toolbar containing the Refresh button)
+    /// │
+    /// ├── [Hidden Clutter] (`ListView` / file thumbnails) <── Forced `SW_HIDE`
+    /// ├── [Hidden Clutter] (Search bar / navigation pane) <── Forced `SW_HIDE`
+    /// └── [Hidden Clutter] (OK / Cancel / Help buttons)   <── Forced `SW_HIDE`
+    ///
+    /// # Execution Flow & The Two HWNDs:
+    /// │
+    /// ├── 1. Cache Check (`if self.rebar_hwnd.0.is_null()`)
+    /// │    ├── Hit: HWNDs already cached -> skips searching entirely -> instant 0ms return.
+    /// │    └── Miss: First run -> proceeds to step 2 to do the heavy tree scan.
+    /// │
+    /// ├── 2. Locate `rebar_hwnd`:
+    /// │    Searches the control tree for `"ReBarWindow32"`. We need this handle directly
+    /// │    to measure its real physical pixel height (`measure_rebar_height`) for clipping.
+    /// │
+    /// ├── 3. Trace `top_hwnd`:
+    /// │    Walks up the parent chain until reaching the immediate child of `dlg_hwnd`.
+    /// │    Later, `isolate_rebar_only` runs a loop to hide all direct children of `dlg_hwnd`.
+    /// │    We save `top_hwnd` to serve as a whitelist check (`if child != top`), ensuring
+    /// │    the loop skips the entire branch that contains our address bar.
+    /// │
+    /// ├── 4. Store Cache (`self.rebar_hwnd = rebar; self.top_hwnd = top;`):
+    /// │    Dragging or resizing the host window bombards this procedure with dozens of
+    /// │    `WM_WINDOWPOSCHANGED` messages per second. Writing these two fields saves the
+    /// │    resolved handles in state permanently. This turns what would be an expensive,
+    /// │    lag-inducing recursive search on every resize frame into a single pointer read.
+    /// │
+    /// └── 5. Subclass Address Band:
+    ///      Hooks into `"Address Band Root"` to hijack the `0x0066` refresh button clicks.
+    fn setup_address_bar(&mut self, dlg_hwnd: HWND) -> Option<(HWND, HWND)> {
         if self.rebar_hwnd.0.is_null() {
             let rebar = find_child_by_class(dlg_hwnd, "ReBarWindow32")?;
             // Find the container right under dlg_hwnd that holds the rebar,
@@ -246,11 +294,27 @@ impl SubclassState {
             self.rebar_hwnd = rebar;
             self.top_hwnd = top;
         }
+
+        if !self.address_band_subclassed
+            && let Some(addr_band) = find_child_by_class(self.rebar_hwnd, "Address Band Root")
+            && unsafe {
+                SetWindowSubclass(
+                    addr_band,
+                    Some(address_band_proc),
+                    ADDRESS_BAND_SUBCLASS_ID,
+                    self.host_hwnd.0 as usize,
+                )
+                .as_bool()
+            }
+        {
+            self.address_band_subclassed = true;
+        }
+
         Some((self.rebar_hwnd, self.top_hwnd))
     }
 
     fn rebar_height(&mut self, dlg_hwnd: HWND) -> i32 {
-        self.ensure_rebar(dlg_hwnd)
+        self.setup_address_bar(dlg_hwnd)
             .map_or(0, |(rebar, _)| measure_rebar_height(rebar))
     }
 }
@@ -277,7 +341,7 @@ fn isolate_rebar_only(dlg_hwnd: HWND, state: &mut SubclassState) {
         }
     }
 
-    let Some((_, top)) = state.ensure_rebar(dlg_hwnd) else {
+    let Some((_, top)) = state.setup_address_bar(dlg_hwnd) else {
         return;
     };
 
@@ -352,6 +416,7 @@ impl IFileDialogEvents_Impl for DialogEvents_Impl {
                 host_hwnd: self.host_hwnd,
                 rebar_hwnd: HWND::default(),
                 top_hwnd: HWND::default(),
+                address_band_subclassed: false,
                 last_rgn_height: -1,
             }));
             if !unsafe {
@@ -412,6 +477,38 @@ impl IFileDialogEvents_Impl for DialogEvents_Impl {
     ) -> Result<FDE_OVERWRITE_RESPONSE> {
         Ok(FDEOR_DEFAULT)
     }
+}
+
+unsafe extern "system" fn address_band_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+    uid_subclass: usize,
+    dw_ref_data: usize,
+) -> LRESULT {
+    match msg {
+        WM_COMMAND => {
+            let cmd_id = (wparam.0) as u16;
+            let notify = (wparam.0 >> 16) as u16;
+            if cmd_id == CMD_ADDRESS_BAR_REFRESH && notify == BN_CLICKED as u16 {
+                let host_hwnd = HWND(dw_ref_data as *mut _);
+                if !host_hwnd.0.is_null() {
+                    let _ = unsafe {
+                        PostMessageW(Some(host_hwnd), WM_APP_REFRESH, WPARAM(0), LPARAM(0))
+                    };
+                }
+                // Consume the command so the hidden internal dialog view doesn't do redundant work.
+                return LRESULT(0);
+            }
+        }
+        WM_NCDESTROY => unsafe {
+            let _ = RemoveWindowSubclass(hwnd, Some(address_band_proc), uid_subclass);
+        },
+        _ => {}
+    }
+
+    unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) }
 }
 
 unsafe extern "system" fn frozen_child_proc(

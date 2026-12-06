@@ -87,6 +87,12 @@ impl ShellBrowser {
         self.navigate_to_path(w!("C:\\"))
     }
 
+    /// Refreshes the currently active `IShellView`.
+    pub fn refresh(&self) -> Result<()> {
+        let view: IShellView = unsafe { self.browser.GetCurrentView()? };
+        unsafe { view.Refresh() }
+    }
+
     /// Explicitly tears down `IExplorerBrowser` while its host window is still alive.
     /// Must be called before `DestroyWindow(host_hwnd)` per Microsoft's COM contract.
     pub fn destroy(&mut self) {
