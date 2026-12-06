@@ -14,6 +14,7 @@ use windows::Win32::Graphics::Dwm::{DWMWA_TRANSITIONS_FORCEDISABLED, DwmSetWindo
 use windows::Win32::System::LibraryLoader::{
     GetModuleHandleW, GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
 };
+use windows::Win32::System::SystemInformation::OSVERSIONINFOW;
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::WindowsAndMessaging::{
     CWPSTRUCT, CallNextHookEx, HHOOK, HMENU, MENUITEMINFOW, MFT_OWNERDRAW, MIIM_FTYPE,
@@ -49,6 +50,7 @@ type FnCoGetClassObject = unsafe extern "system" fn(
     ppv: *mut *mut c_void,
 ) -> HRESULT;
 
+type FnRtlGetVersion = unsafe extern "system" fn(*mut OSVERSIONINFOW) -> NTSTATUS;
 type FnMenuItemInfoW = unsafe extern "system" fn(HMENU, u32, BOOL, *const MENUITEMINFOW) -> BOOL;
 type FnGetSystemMetricsForDpi = unsafe extern "system" fn(index: i32, dpi: u32) -> i32;
 
@@ -96,7 +98,9 @@ impl HookGuard {
             hooked_insert_menu_item_w as *const (),
             &HOOK_INSERT_MENU_ITEM_INFO,
         )?;
-        install_explorer_frame_metrics_iat_hook()?;
+        if is_windows_10() {
+            install_explorer_frame_metrics_iat_hook()?;
+        }
         install_detour(
             w!("combase.dll"),
             s!("CoCreateInstance"),
@@ -123,6 +127,28 @@ impl HookGuard {
             dwm_hook: Some(dwm_hook),
         })
     }
+}
+
+/// Returns `true` on Windows 10 (`10.0.<22000`) via `ntdll!RtlGetVersion`, skipping
+/// Windows 11 (`>= 22000`).
+/// NOTE: Alternative approaches to shrink the Windows 11 address bar are omitted for now as they cause abnormal icon heights.
+fn is_windows_10() -> bool {
+    let Ok(ntdll) = (unsafe { GetModuleHandleW(w!("ntdll.dll")) }) else {
+        return false;
+    };
+    let Some(proc_addr) = (unsafe { GetProcAddress(ntdll, s!("RtlGetVersion")) }) else {
+        return false;
+    };
+
+    let rtl_get_version: FnRtlGetVersion = unsafe { std::mem::transmute(proc_addr) };
+    let mut info = OSVERSIONINFOW {
+        dwOSVersionInfoSize: size_of::<OSVERSIONINFOW>() as u32,
+        ..Default::default()
+    };
+
+    unsafe { rtl_get_version(&raw mut info) }.is_ok()
+        && info.dwMajorVersion == 10
+        && info.dwBuildNumber < 22_000
 }
 
 fn ensure_module_loaded(module: PCWSTR) -> Result<HMODULE> {
