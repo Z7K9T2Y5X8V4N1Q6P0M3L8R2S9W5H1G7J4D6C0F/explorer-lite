@@ -7,7 +7,7 @@
 
 **Just a "native" file manager for Windows.**
 
-Combines native Windows Shell components with in-process Win32 API hooks to restore a fast, zero-bloat, Win32 Classic browsing experience on Windows 10+ — without modifying system files or registry themes.
+Combines native Windows Shell components with in-process Win32 API hooks to restore a fast, zero-bloat, Win32 Classic browsing experience on Windows 10+.
 
 <details>
 <summary>Screenshot</summary>

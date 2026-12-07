@@ -1,6 +1,6 @@
 //! Safe wrapper around Windows `IExplorerBrowser`.
 
-use crate::core::com::CoTaskMem;
+use crate::core::com::{CoTaskMem, StaBound};
 use windows::Win32::Foundation::{E_ABORT, HWND, RECT};
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
 use windows::Win32::UI::Shell::Common::ITEMIDLIST;
@@ -55,7 +55,7 @@ impl ShellBrowser {
         }
 
         let events: IExplorerBrowserEvents = BrowserEvents {
-            on_navigate: Box::new(on_navigate),
+            on_navigate: StaBound::new(Box::new(on_navigate)),
         }
         .into();
         let cookie = unsafe { browser.Advise(&events).ok() };
@@ -113,10 +113,12 @@ impl ShellBrowser {
     }
 }
 
+type NavigateCallback = Box<dyn Fn(&IShellItem)>;
+
 // NOTE: #[implement] macro expansion triggers clippy::ref_as_ptr internally.
 #[implement(IExplorerBrowserEvents)]
 struct BrowserEvents {
-    on_navigate: Box<dyn Fn(&IShellItem)>,
+    on_navigate: StaBound<NavigateCallback>,
 }
 
 impl IExplorerBrowserEvents_Impl for BrowserEvents_Impl {
@@ -139,7 +141,7 @@ impl IExplorerBrowserEvents_Impl for BrowserEvents_Impl {
             && let Ok(item) = unsafe { SHCreateItemFromIDList::<IShellItem>(pidlfolder) }
         {
             // Send ShellBrowserNavigated message.
-            (self.on_navigate)(&item);
+            (self.on_navigate.get())(&item);
         }
         Ok(())
     }

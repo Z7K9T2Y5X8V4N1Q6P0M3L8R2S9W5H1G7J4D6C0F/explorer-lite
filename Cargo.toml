@@ -1,6 +1,6 @@
 [package]
 name = "explorer-lite"
-version = "0.1.7"
+version = "0.1.8"
 edition = "2024"
 description = "\"Native\" file manager for Windows"
 readme = "README.md"
@@ -14,7 +14,7 @@ retour = { version = "0.3.1" }
 winreg = "0.56.0"
 
 [dependencies.windows]
-version = "0.62.2"
+version = "0.101.0"
 features = [
   "Wdk_Foundation",
   "Win32_Foundation",
@@ -40,7 +40,7 @@ features = [
 ]
 
 [dependencies.windows-core]
-version = "0.62.2"
+version = "0.101.0"
 
 [build-dependencies]
 embed-manifest = "1.5.0"

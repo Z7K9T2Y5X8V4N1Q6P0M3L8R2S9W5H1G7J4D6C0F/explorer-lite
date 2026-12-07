@@ -1,5 +1,6 @@
 //! Embedded `IFileOpenDialog` used as the top address bar.
 
+use crate::core::com::StaBound;
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use windows::Win32::Foundation::{E_NOTIMPL, HWND, LPARAM, LRESULT, RECT, WPARAM};
@@ -75,10 +76,12 @@ impl AddressBar {
         let dlg_hwnd = Rc::new(Cell::new(HWND::default()));
         let ignore_next_folder = Rc::new(RefCell::new(None));
         let events: IFileDialogEvents = DialogEvents {
-            host_hwnd,
-            dlg_hwnd: Rc::clone(&dlg_hwnd),
-            ignore_next_folder: Rc::clone(&ignore_next_folder),
-            on_folder_change: Box::new(on_folder_change),
+            inner: StaBound::new(DialogEventsInner {
+                host_hwnd,
+                dlg_hwnd: Rc::clone(&dlg_hwnd),
+                ignore_next_folder: Rc::clone(&ignore_next_folder),
+                on_folder_change: Box::new(on_folder_change),
+            }),
         }
         .into();
 
@@ -359,13 +362,17 @@ fn isolate_rebar_only(dlg_hwnd: HWND, state: &mut SubclassState) {
     }
 }
 
-// NOTE: #[implement] macro expansion triggers clippy::ref_as_ptr internally.
-#[implement(IFileDialogEvents)]
-struct DialogEvents {
+struct DialogEventsInner {
     host_hwnd: HWND,
     dlg_hwnd: Rc<Cell<HWND>>,
     ignore_next_folder: Rc<RefCell<Option<IShellItem>>>,
     on_folder_change: Box<dyn Fn(&IShellItem)>,
+}
+
+// NOTE: #[implement] macro expansion triggers clippy::ref_as_ptr internally.
+#[implement(IFileDialogEvents)]
+struct DialogEvents {
+    inner: StaBound<DialogEventsInner>,
 }
 
 impl IFileDialogEvents_Impl for DialogEvents_Impl {
@@ -380,16 +387,17 @@ impl IFileDialogEvents_Impl for DialogEvents_Impl {
     fn OnFolderChange(&self, pfd: Ref<IFileDialog>) -> Result<()> {
         let dialog = pfd.ok().expect("OnFolderChange received null IFileDialog");
 
+        let inner = self.inner.get();
         let mut first_attach = false;
         // IFileDialogEvents has no "OnCreate" callback; the first OnFolderChange is the earliest
         // point where the dialog HWND exists but isn't shown yet. Grab it via IOleWindow, turn it
         // into a WS_CHILD, and stuff it into the host before it can flash on screen.
-        if self.dlg_hwnd.get().0.is_null()
+        if inner.dlg_hwnd.get().0.is_null()
             && let Ok(ole_win) = dialog.cast::<IOleWindow>()
             && let Ok(dlg_hwnd) = unsafe { ole_win.GetWindow() }
         {
             first_attach = true;
-            self.dlg_hwnd.set(dlg_hwnd);
+            inner.dlg_hwnd.set(dlg_hwnd);
 
             let style = unsafe { GetWindowLongW(dlg_hwnd, GWL_STYLE) } as u32;
             let new_style = (style
@@ -413,7 +421,7 @@ impl IFileDialogEvents_Impl for DialogEvents_Impl {
             // So we're forced to use Box::into_raw to strip away Rust's auto-cleanup,
             // hand the raw pointer over to Windows, and clean it up ourselves in WM_NCDESTROY.
             let state = Box::into_raw(Box::new(SubclassState {
-                host_hwnd: self.host_hwnd,
+                host_hwnd: inner.host_hwnd,
                 rebar_hwnd: HWND::default(),
                 top_hwnd: HWND::default(),
                 address_band_subclassed: false,
@@ -431,16 +439,17 @@ impl IFileDialogEvents_Impl for DialogEvents_Impl {
                 // Reclaim state if subclass registration failed.
                 unsafe { drop(Box::from_raw(state)) };
             }
-            if let Err(err) = unsafe { SetParent(dlg_hwnd, Some(self.host_hwnd)) } {
+            if let Err(err) = unsafe { SetParent(dlg_hwnd, Some(inner.host_hwnd)) } {
                 log::error!("IFileDialog::SetParent failed: {err:?}");
             }
             let _ =
-                unsafe { PostMessageW(Some(self.host_hwnd), WM_APP_LAYOUT, WPARAM(0), LPARAM(0)) };
+                unsafe { PostMessageW(Some(inner.host_hwnd), WM_APP_LAYOUT, WPARAM(0), LPARAM(0)) };
         }
 
         if !first_attach && let Ok(folder) = unsafe { dialog.GetFolder() } {
             let ignored =
-                self.ignore_next_folder
+                inner
+                    .ignore_next_folder
                     .borrow_mut()
                     .take()
                     .is_some_and(|expected| unsafe {
@@ -448,7 +457,7 @@ impl IFileDialogEvents_Impl for DialogEvents_Impl {
                     });
             if !ignored {
                 // Send AddressBarNavigated message.
-                (self.on_folder_change)(&folder);
+                (inner.on_folder_change)(&folder);
             }
         }
         Ok(())

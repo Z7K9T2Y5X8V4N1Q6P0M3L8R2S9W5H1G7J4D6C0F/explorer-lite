@@ -129,8 +129,7 @@ impl HookGuard {
     }
 }
 
-/// Returns `true` on Windows 10 (`10.0.<22000`) via `ntdll!RtlGetVersion`, skipping
-/// Windows 11 (`>= 22000`).
+/// Returns `true` on Windows 10 (`10.0.<22000`) via `ntdll!RtlGetVersion`, skipping Windows 11 (`>= 22000`).
 /// NOTE: Alternative approaches to shrink the Windows 11 address bar are omitted for now as they cause abnormal icon heights.
 fn is_windows_10() -> bool {
     let Ok(ntdll) = (unsafe { GetModuleHandleW(w!("ntdll.dll")) }) else {
@@ -380,7 +379,7 @@ unsafe extern "system" fn hooked_insert_menu_item_w(
 /// Strips the `MFT_OWNERDRAW` ("draw it myself") flag from menu items before forwarding to Windows.
 ///
 /// Why this is needed:
-///   Even after blocking Win11's modern XAML context menu, Windows Shell still marks many menu
+///   Even after blocking Windows 10's modern Immersive Menu, Windows Shell still marks many menu
 ///   items with `MFT_OWNERDRAW` so it can custom-draw oversized, padded modern-style menu rows
 ///   (which look broken or bloated under Classic Theme). By quietly erasing that flag, Windows
 ///   itself takes over painting every item with clean, uniform Classic Win32 styling.
