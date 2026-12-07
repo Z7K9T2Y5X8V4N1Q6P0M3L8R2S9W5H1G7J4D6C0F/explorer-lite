@@ -9,7 +9,7 @@ pub mod ui;
 use crate::core::com::ComGuard;
 use crate::core::hook::HookGuard;
 use crate::shell::appearance::WindowAppearance;
-use crate::shell::browser::ShellBrowser;
+use crate::shell::browser::{ShellBrowser, default_launch_folder};
 use crate::shell::dialog::{AddressBar, WM_APP_LAYOUT, WM_APP_REFRESH};
 use crate::ui::window::{MainWindow, WindowHandler};
 use std::collections::VecDeque;
@@ -17,11 +17,11 @@ use std::rc::Rc;
 use std::sync::{Arc, Mutex, PoisonError};
 use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::UpdateWindow;
-use windows::Win32::UI::Shell::{IShellItem, SHCreateItemFromParsingName, SICHINT_CANONICAL};
+use windows::Win32::UI::Shell::{IShellItem, SICHINT_CANONICAL};
 use windows::Win32::UI::WindowsAndMessaging::{
     DestroyWindow, GetClientRect, PostMessageW, SW_SHOW, ShowWindow, WM_APP,
 };
-use windows::core::{AgileReference, Result, w};
+use windows::core::{AgileReference, Result};
 
 const WM_APP_START_DIALOG: u32 = WM_APP + 2;
 const WM_APP_EVENT: u32 = WM_APP + 3;
@@ -207,7 +207,7 @@ impl WindowHandler for AppController {
             }
         })?;
 
-        let initial_folder = unsafe { SHCreateItemFromParsingName(w!("C:\\"), None)? };
+        let initial_folder = default_launch_folder()?;
         shell_browser.browse_to_item(&initial_folder)?;
 
         let address_bar_events = events.clone();
@@ -265,7 +265,7 @@ impl WindowHandler for AppController {
     ///
     /// Shutdown: Why closing goes through `WM_APP_START_DIALOG` instead of destroying right away
     /// │
-    /// ├── 1. User clicks Close (`X`) -> `on_close` catches `WM_CLOSE` (doesn't destroy host yet)
+    /// ├── 1. User clicks the Window Close button -> `on_close` catches `WM_CLOSE` (doesn't destroy host yet)
     /// │    └──> Calls `address_bar.close()`, which sends `IDCANCEL` to the dialog
     /// │
     /// ├── 2. `IFileOpenDialog` unblocks!

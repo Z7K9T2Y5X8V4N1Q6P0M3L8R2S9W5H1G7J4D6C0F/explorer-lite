@@ -5,12 +5,22 @@ use windows::Win32::Foundation::{E_ABORT, HWND, RECT};
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
 use windows::Win32::UI::Shell::Common::ITEMIDLIST;
 use windows::Win32::UI::Shell::{
-    EBO_ALWAYSNAVIGATE, EBO_NOBORDER, EBO_SHOWFRAMES, ExplorerBrowser, FOLDERSETTINGS, FVM_AUTO,
+    BHID_SFObject, EBO_ALWAYSNAVIGATE, EBO_NOBORDER, EBO_SHOWFRAMES, ExplorerBrowser,
+    FOLDERID_ComputerFolder, FOLDERID_Downloads, FOLDERID_SkyDrive, FOLDERSETTINGS, FVM_AUTO,
     FWF_NOHEADERINALLVIEWS, FWF_NOWEBVIEW, FWF_SHOWSELALWAYS, IExplorerBrowser,
-    IExplorerBrowserEvents, IExplorerBrowserEvents_Impl, IShellItem, IShellView, SBSP_ABSOLUTE,
-    SHCreateItemFromIDList, SHCreateItemFromParsingName, SIGDN_DESKTOPABSOLUTEPARSING,
+    IExplorerBrowserEvents, IExplorerBrowserEvents_Impl, IShellFolder, IShellItem, IShellView,
+    KF_FLAG_DEFAULT, SBSP_ABSOLUTE, SHCreateItemFromIDList, SHCreateItemFromParsingName,
+    SHGetKnownFolderItem, SIGDN_DESKTOPABSOLUTEPARSING,
 };
-use windows::core::{PCWSTR, Ref, Result, implement, w};
+use windows::core::{GUID, PCWSTR, Ref, Result, implement, w};
+use winreg::RegKey;
+use winreg::enums::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE};
+
+const EXPLORER_ADVANCED_KEY: &str =
+    "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Advanced";
+
+const HOME_FOLDER_URI: PCWSTR = w!("shell:::{f874310e-b6b7-47dc-bc84-b9e6b38f5903}");
+const QUICK_ACCESS_URI: PCWSTR = w!("shell:::{679f85cb-0220-4080-b29b-5540cc05aab6}");
 
 const CONTROL_PANEL_GUIDS: [&[u8]; 2] = [
     b"26ee0668-a00a-44d7-9371-beb064c98683", // Control Panel (Category View)
@@ -82,9 +92,10 @@ impl ShellBrowser {
         self.browse_to_item(&item)
     }
 
-    /// Navigates the browser to the default initial location (e.g. `C:\`).
+    /// Navigates the browser to the user's configured default launch folder.
     pub fn navigate_to_default(&self) -> Result<()> {
-        self.navigate_to_path(w!("C:\\"))
+        let item = default_launch_folder()?;
+        self.browse_to_item(&item)
     }
 
     /// Refreshes the currently active `IShellView`.
@@ -111,6 +122,64 @@ impl ShellBrowser {
     pub fn inner(&self) -> &IExplorerBrowser {
         &self.browser
     }
+}
+
+/// Resolves the default startup folder following Windows Explorer's `LaunchTo` setting.
+///
+/// Reads `LaunchTo` from
+/// `Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced` (checking `HKCU` first, then `HKLM`):
+/// - `1`: This PC (`FOLDERID_ComputerFolder`)
+/// - `3`: Downloads (`FOLDERID_Downloads`)
+/// - `4`: `OneDrive` (`FOLDERID_SkyDrive`)
+/// - `Missing` / `0` / `2` / other: Home (Windows 11) or Quick Access (Windows 10)
+///
+/// For non-This-PC targets, falls back through Home -> Quick Access -> This PC when unavailable;
+/// returns an error if This PC itself cannot be resolved.
+pub fn default_launch_folder() -> Result<IShellItem> {
+    match read_launch_to() {
+        Some(1) => resolve_this_pc(),
+        Some(3) => known_folder_item(&FOLDERID_Downloads).or_else(|_| resolve_home_fallback()),
+        Some(4) => known_folder_item(&FOLDERID_SkyDrive).or_else(|_| resolve_home_fallback()),
+        _ => resolve_home_fallback(),
+    }
+}
+
+fn read_launch_to() -> Option<u32> {
+    [HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE]
+        .into_iter()
+        .find_map(|hive| {
+            RegKey::predef(hive)
+                .open_subkey(EXPLORER_ADVANCED_KEY)
+                .and_then(|key| key.get_value::<u32, _>("LaunchTo"))
+                .ok()
+        })
+}
+
+fn resolve_home_fallback() -> Result<IShellItem> {
+    parse_shell_item(HOME_FOLDER_URI)
+        .or_else(|_| parse_shell_item(QUICK_ACCESS_URI))
+        .or_else(|_| resolve_this_pc())
+}
+
+fn resolve_this_pc() -> Result<IShellItem> {
+    known_folder_item(&FOLDERID_ComputerFolder)
+}
+
+fn known_folder_item(folder_id: &GUID) -> Result<IShellItem> {
+    unsafe { SHGetKnownFolderItem(folder_id, KF_FLAG_DEFAULT, None) }
+}
+
+fn parse_shell_item(path: PCWSTR) -> Result<IShellItem> {
+    let item: IShellItem = unsafe { SHCreateItemFromParsingName(path, None)? };
+    // `SHCreateItemFromParsingName` is purely syntactical and will succeed for any validly
+    // formatted URI (e.g. `shell:::{GUID}`), even if the CLSID does not exist on this OS version
+    // (such as Windows 11's Home folder on Windows 10) or isn't a navigatable folder.
+    //
+    // Attempting to bind `BHID_SFObject` forces Windows to resolve the CLSID against the registry
+    // and asserts that the target is an actual, accessible container (`IShellFolder`). If it is not
+    // registered or not a folder, it fails early and allows the fallback chain to continue.
+    let _: IShellFolder = unsafe { item.BindToHandler(None, &BHID_SFObject)? };
+    Ok(item)
 }
 
 // NOTE: #[implement] macro expansion triggers clippy::ref_as_ptr internally.
