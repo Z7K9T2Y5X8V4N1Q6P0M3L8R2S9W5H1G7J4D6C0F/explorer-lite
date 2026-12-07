@@ -12,50 +12,61 @@ use crate::shell::appearance::WindowAppearance;
 use crate::shell::browser::ShellBrowser;
 use crate::shell::dialog::{AddressBar, WM_APP_LAYOUT, WM_APP_REFRESH};
 use crate::ui::window::{MainWindow, WindowHandler};
-use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::rc::Rc;
+use std::sync::{Arc, Mutex, PoisonError};
 use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::UpdateWindow;
 use windows::Win32::UI::Shell::{IShellItem, SHCreateItemFromParsingName, SICHINT_CANONICAL};
 use windows::Win32::UI::WindowsAndMessaging::{
     DestroyWindow, GetClientRect, PostMessageW, SW_SHOW, ShowWindow, WM_APP,
 };
-use windows::core::{Result, w};
+use windows::core::{AgileReference, Result, w};
 
 const WM_APP_START_DIALOG: u32 = WM_APP + 2;
 const WM_APP_EVENT: u32 = WM_APP + 3;
 
 /// High-level UI events routed to `AppController`.
 enum AppEvent {
-    AddressBarNavigated(IShellItem),
-    ShellBrowserNavigated(IShellItem),
+    AddressBarNavigated(AgileReference<IShellItem>),
+    ShellBrowserNavigated(AgileReference<IShellItem>),
 }
 
-/// Lightweight single-threaded event queue that wakes the host window via `PostMessageW`.
+/// Lightweight thread-safe event queue that wakes the host window via `PostMessageW`.
 #[derive(Clone)]
 struct EventQueue {
-    hwnd: HWND,
-    queue: Rc<RefCell<VecDeque<AppEvent>>>,
+    hwnd: usize,
+    queue: Arc<Mutex<VecDeque<AppEvent>>>,
 }
 
 impl EventQueue {
     fn new(hwnd: HWND) -> Self {
         Self {
-            hwnd,
-            queue: Rc::new(RefCell::new(VecDeque::new())),
+            hwnd: hwnd.0 as usize,
+            queue: Arc::new(Mutex::new(VecDeque::new())),
         }
     }
 
     fn push(&self, event: AppEvent) {
-        self.queue.borrow_mut().push_back(event);
+        self.queue
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push_back(event);
         unsafe {
-            let _ = PostMessageW(Some(self.hwnd), WM_APP_EVENT, WPARAM(0), LPARAM(0));
+            let _ = PostMessageW(
+                Some(HWND(self.hwnd as *mut _)),
+                WM_APP_EVENT,
+                WPARAM(0),
+                LPARAM(0),
+            );
         }
     }
 
     fn pop(&self) -> Option<AppEvent> {
-        self.queue.borrow_mut().pop_front()
+        self.queue
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .pop_front()
     }
 }
 
@@ -147,6 +158,9 @@ impl AppController {
         while let Some(event) = queue.pop() {
             match event {
                 AppEvent::AddressBarNavigated(folder) => {
+                    let Ok(folder) = folder.resolve() else {
+                        continue;
+                    };
                     self.current_folder = Some(folder.clone());
                     self.appearance.update(hwnd, &folder);
                     if let Some(shell_browser) = self.shell_browser.as_ref()
@@ -158,6 +172,9 @@ impl AppController {
                     }
                 }
                 AppEvent::ShellBrowserNavigated(item) => {
+                    let Ok(item) = item.resolve() else {
+                        continue;
+                    };
                     if self.is_current_folder(&item) {
                         continue;
                     }
@@ -181,20 +198,28 @@ impl WindowHandler for AppController {
         let client_rect = RECT::default();
         let events = EventQueue::new(hwnd);
 
-        let tx_shell_browser = events.clone();
+        let shell_browser_events = events.clone();
         let shell_browser = ShellBrowser::new(hwnd, &client_rect, move |item| {
-            tx_shell_browser.push(AppEvent::ShellBrowserNavigated(item.clone()));
+            if let Ok(agile) = AgileReference::new(item).inspect_err(|err| {
+                log::warn!("Failed to create AgileReference for ShellBrowser item: {err:?}");
+            }) {
+                shell_browser_events.push(AppEvent::ShellBrowserNavigated(agile));
+            }
         })?;
 
         let initial_folder = unsafe { SHCreateItemFromParsingName(w!("C:\\"), None)? };
         shell_browser.browse_to_item(&initial_folder)?;
 
-        let tx_address_bar = events.clone();
+        let address_bar_events = events.clone();
         let address_bar = Rc::new(AddressBar::new(
             hwnd,
             &initial_folder,
             move |folder: &IShellItem| {
-                tx_address_bar.push(AppEvent::AddressBarNavigated(folder.clone()));
+                if let Ok(agile) = AgileReference::new(folder).inspect_err(|err| {
+                    log::warn!("Failed to create AgileReference for AddressBar folder: {err:?}");
+                }) {
+                    address_bar_events.push(AppEvent::AddressBarNavigated(agile));
+                }
             },
         )?);
 

@@ -1,8 +1,8 @@
 //! Embedded `IFileOpenDialog` used as the top address bar.
 
-use crate::core::com::StaBound;
-use std::cell::{Cell, RefCell};
-use std::rc::Rc;
+use std::cell::Cell;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use windows::Win32::Foundation::{E_NOTIMPL, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{CreateRectRgn, DeleteObject, SetWindowRgn};
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
@@ -26,7 +26,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WS_EX_DLGMODALFRAME, WS_EX_WINDOWEDGE, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU,
     WS_THICKFRAME, WS_VISIBLE,
 };
-use windows::core::{Interface, Ref, Result, implement};
+use windows::core::{AgileReference, Interface, Ref, Result, implement};
 
 const SUBCLASS_ID: usize = 1;
 const FROZEN_CHILD_SUBCLASS_ID: usize = 2;
@@ -43,10 +43,10 @@ pub const WM_APP_REFRESH: u32 = WM_APP + 4;
 /// Wraps an embedded `IFileOpenDialog` clipped down to its top `ReBarWindow32`.
 pub struct AddressBar {
     dialog: IFileOpenDialog,
-    dlg_hwnd: Rc<Cell<HWND>>,
+    dlg_hwnd: Arc<AtomicUsize>,
     rebar_hwnd: Cell<HWND>,
     last_width: Cell<i32>,
-    ignore_next_folder: Rc<RefCell<Option<IShellItem>>>,
+    ignore_next_folder: Arc<Mutex<Option<AgileReference<IShellItem>>>>,
     cookie: u32,
 }
 
@@ -63,7 +63,7 @@ impl AddressBar {
     pub fn new(
         host_hwnd: HWND,
         initial_folder: &IShellItem,
-        on_folder_change: impl Fn(&IShellItem) + 'static,
+        on_folder_change: impl Fn(&IShellItem) + Send + Sync + 'static,
     ) -> Result<Self> {
         let dialog: IFileOpenDialog =
             unsafe { CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER)? };
@@ -73,15 +73,13 @@ impl AddressBar {
             dialog.SetFolder(initial_folder)?;
         }
 
-        let dlg_hwnd = Rc::new(Cell::new(HWND::default()));
-        let ignore_next_folder = Rc::new(RefCell::new(None));
+        let dlg_hwnd = Arc::new(AtomicUsize::new(0));
+        let ignore_next_folder = Arc::new(Mutex::new(None));
         let events: IFileDialogEvents = DialogEvents {
-            inner: StaBound::new(DialogEventsInner {
-                host_hwnd,
-                dlg_hwnd: Rc::clone(&dlg_hwnd),
-                ignore_next_folder: Rc::clone(&ignore_next_folder),
-                on_folder_change: Box::new(on_folder_change),
-            }),
+            host_hwnd: host_hwnd.0 as usize,
+            dlg_hwnd: Arc::clone(&dlg_hwnd),
+            ignore_next_folder: Arc::clone(&ignore_next_folder),
+            on_folder_change: Box::new(on_folder_change),
         }
         .into();
 
@@ -105,10 +103,16 @@ impl AddressBar {
 
     /// Updates the address bar folder to `target`, ignoring the single async echo it triggers.
     pub fn set_folder(&self, target: &IShellItem) -> Result<()> {
-        *self.ignore_next_folder.borrow_mut() = Some(target.clone());
+        *self
+            .ignore_next_folder
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(AgileReference::new(target)?);
         let res = unsafe { self.dialog.SetFolder(target) };
         if res.is_err() {
-            *self.ignore_next_folder.borrow_mut() = None;
+            *self
+                .ignore_next_folder
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner) = None;
         }
         res
     }
@@ -116,7 +120,7 @@ impl AddressBar {
     /// Returns the embedded dialog `HWND` if attached.
     #[must_use]
     pub fn hwnd(&self) -> HWND {
-        self.dlg_hwnd.get()
+        HWND(self.dlg_hwnd.load(Ordering::Acquire) as *mut _)
     }
 
     /// Resizes the embedded dialog to match the host width.
@@ -362,17 +366,13 @@ fn isolate_rebar_only(dlg_hwnd: HWND, state: &mut SubclassState) {
     }
 }
 
-struct DialogEventsInner {
-    host_hwnd: HWND,
-    dlg_hwnd: Rc<Cell<HWND>>,
-    ignore_next_folder: Rc<RefCell<Option<IShellItem>>>,
-    on_folder_change: Box<dyn Fn(&IShellItem)>,
-}
-
 // NOTE: #[implement] macro expansion triggers clippy::ref_as_ptr internally.
 #[implement(IFileDialogEvents)]
 struct DialogEvents {
-    inner: StaBound<DialogEventsInner>,
+    host_hwnd: usize,
+    dlg_hwnd: Arc<AtomicUsize>,
+    ignore_next_folder: Arc<Mutex<Option<AgileReference<IShellItem>>>>,
+    on_folder_change: Box<dyn Fn(&IShellItem) + Send + Sync>,
 }
 
 impl IFileDialogEvents_Impl for DialogEvents_Impl {
@@ -387,18 +387,18 @@ impl IFileDialogEvents_Impl for DialogEvents_Impl {
     fn OnFolderChange(&self, pfd: Ref<IFileDialog>) -> Result<()> {
         let dialog = pfd.ok().expect("OnFolderChange received null IFileDialog");
 
-        let inner = self.inner.get();
-        let mut first_attach = false;
         // IFileDialogEvents has no "OnCreate" callback; the first OnFolderChange is the earliest
         // point where the dialog HWND exists but isn't shown yet. Grab it via IOleWindow, turn it
         // into a WS_CHILD, and stuff it into the host before it can flash on screen.
-        if inner.dlg_hwnd.get().0.is_null()
+        let mut first_attach = false;
+        if self.dlg_hwnd.load(Ordering::Acquire) == 0
             && let Ok(ole_win) = dialog.cast::<IOleWindow>()
             && let Ok(dlg_hwnd) = unsafe { ole_win.GetWindow() }
         {
             first_attach = true;
-            inner.dlg_hwnd.set(dlg_hwnd);
+            self.dlg_hwnd.store(dlg_hwnd.0 as usize, Ordering::Release);
 
+            let host_hwnd = HWND(self.host_hwnd as *mut _);
             let style = unsafe { GetWindowLongW(dlg_hwnd, GWL_STYLE) } as u32;
             let new_style = (style
                 & !(WS_POPUP.0
@@ -421,7 +421,7 @@ impl IFileDialogEvents_Impl for DialogEvents_Impl {
             // So we're forced to use Box::into_raw to strip away Rust's auto-cleanup,
             // hand the raw pointer over to Windows, and clean it up ourselves in WM_NCDESTROY.
             let state = Box::into_raw(Box::new(SubclassState {
-                host_hwnd: inner.host_hwnd,
+                host_hwnd,
                 rebar_hwnd: HWND::default(),
                 top_hwnd: HWND::default(),
                 address_band_subclassed: false,
@@ -439,25 +439,25 @@ impl IFileDialogEvents_Impl for DialogEvents_Impl {
                 // Reclaim state if subclass registration failed.
                 unsafe { drop(Box::from_raw(state)) };
             }
-            if let Err(err) = unsafe { SetParent(dlg_hwnd, Some(inner.host_hwnd)) } {
+            if let Err(err) = unsafe { SetParent(dlg_hwnd, Some(host_hwnd)) } {
                 log::error!("IFileDialog::SetParent failed: {err:?}");
             }
-            let _ =
-                unsafe { PostMessageW(Some(inner.host_hwnd), WM_APP_LAYOUT, WPARAM(0), LPARAM(0)) };
+            let _ = unsafe { PostMessageW(Some(host_hwnd), WM_APP_LAYOUT, WPARAM(0), LPARAM(0)) };
         }
 
         if !first_attach && let Ok(folder) = unsafe { dialog.GetFolder() } {
-            let ignored =
-                inner
-                    .ignore_next_folder
-                    .borrow_mut()
-                    .take()
-                    .is_some_and(|expected| unsafe {
-                        expected.Compare(&folder, SICHINT_CANONICAL.0 as u32) == Ok(0)
-                    });
+            let ignored = self
+                .ignore_next_folder
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take()
+                .and_then(|expected| expected.resolve().ok())
+                .is_some_and(|expected| unsafe {
+                    expected.Compare(&folder, SICHINT_CANONICAL.0 as u32) == Ok(0)
+                });
             if !ignored {
                 // Send AddressBarNavigated message.
-                (inner.on_folder_change)(&folder);
+                (self.on_folder_change)(&folder);
             }
         }
         Ok(())
