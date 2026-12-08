@@ -217,18 +217,18 @@ unsafe extern "system" fn disable_dwm_transitions_hook(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    if hook_code >= 0 {
-        let cwp = unsafe { &*(lparam.0 as *const CWPSTRUCT) };
-        if cwp.message == WM_CREATE {
-            let _ = unsafe {
-                DwmSetWindowAttribute(
-                    cwp.hwnd,
-                    DWMWA_TRANSITIONS_FORCEDISABLED,
-                    std::ptr::from_ref(&TRUE).cast(),
-                    size_of::<BOOL>() as u32,
-                )
-            };
-        }
+    if hook_code >= 0
+        && let Some(cwp) = unsafe { (lparam.0 as *const CWPSTRUCT).as_ref() }
+        && cwp.message == WM_CREATE
+    {
+        let _ = unsafe {
+            DwmSetWindowAttribute(
+                cwp.hwnd,
+                DWMWA_TRANSITIONS_FORCEDISABLED,
+                std::ptr::from_ref(&TRUE).cast(),
+                size_of::<BOOL>() as u32,
+            )
+        };
     }
 
     unsafe { CallNextHookEx(None, hook_code, wparam, lparam) }

@@ -537,13 +537,14 @@ unsafe extern "system" fn frozen_child_proc(
         // the dialog keeps trying to show and resize them when switching folders,
         // so intercept them right here to keep them hidden forever.
         WM_WINDOWPOSCHANGING => {
-            let wp = unsafe { &mut *(lparam.0 as *mut WINDOWPOS) };
-            wp.flags = (wp.flags & !SWP_SHOWWINDOW)
-                | SWP_NOSIZE
-                | SWP_NOMOVE
-                | SWP_NOREDRAW
-                | SWP_HIDEWINDOW;
-            return LRESULT(0);
+            if let Some(wp) = unsafe { (lparam.0 as *mut WINDOWPOS).as_mut() } {
+                wp.flags = (wp.flags & !SWP_SHOWWINDOW)
+                    | SWP_NOSIZE
+                    | SWP_NOMOVE
+                    | SWP_NOREDRAW
+                    | SWP_HIDEWINDOW;
+                return LRESULT(0);
+            }
         }
         WM_SIZE => return LRESULT(0),
         WM_NCDESTROY => unsafe {
@@ -565,8 +566,9 @@ unsafe extern "system" fn dlg_subclass_proc(
 ) -> LRESULT {
     match msg {
         WM_WINDOWPOSCHANGING => {
-            let wp = unsafe { &mut *(lparam.0 as *mut WINDOWPOS) };
-            if let Ok(host_hwnd) = unsafe { GetParent(hwnd) } {
+            if let Some(wp) = unsafe { (lparam.0 as *mut WINDOWPOS).as_mut() }
+                && let Ok(host_hwnd) = unsafe { GetParent(hwnd) }
+            {
                 let mut rect = RECT::default();
                 if unsafe { GetClientRect(host_hwnd, &raw mut rect) }.is_ok() {
                     wp.x = 0;
@@ -592,8 +594,8 @@ unsafe extern "system" fn dlg_subclass_proc(
             return res;
         }
         WM_NOTIFY => {
-            let nmhdr = unsafe { &*(lparam.0 as *const NMHDR) };
-            if nmhdr.code == RBN_HEIGHTCHANGE
+            if let Some(nmhdr) = unsafe { (lparam.0 as *const NMHDR).as_ref() }
+                && nmhdr.code == RBN_HEIGHTCHANGE
                 && let Some(state) = unsafe { (dw_ref_data as *mut SubclassState).as_mut() }
             {
                 isolate_rebar_only(hwnd, state);

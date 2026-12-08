@@ -137,16 +137,18 @@ impl<H: WindowHandler + 'static> MainWindow<H> {
         wparam: WPARAM,
         lparam: LPARAM,
     ) -> LRESULT {
-        if msg == WM_GETMINMAXINFO {
-            let mmi = unsafe { &mut *(lparam.0 as *mut MINMAXINFO) };
+        if msg == WM_GETMINMAXINFO
+            && let Some(mmi) = unsafe { (lparam.0 as *mut MINMAXINFO).as_mut() }
+        {
             let dpi = window_dpi(hwnd);
             mmi.ptMinTrackSize.x = (BASE_MIN_TRACK_WIDTH * dpi + BASE_DPI / 2) / BASE_DPI;
             mmi.ptMinTrackSize.y = (BASE_MIN_TRACK_HEIGHT * dpi + BASE_DPI / 2) / BASE_DPI;
             return LRESULT(0);
         }
 
-        if msg == WM_CREATE {
-            let create_struct = unsafe { &*(lparam.0 as *const CREATESTRUCTW) };
+        if msg == WM_CREATE
+            && let Some(create_struct) = unsafe { (lparam.0 as *const CREATESTRUCTW).as_ref() }
+        {
             let handler_ptr = create_struct.lpCreateParams.cast::<H>();
 
             unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, handler_ptr as isize) };
