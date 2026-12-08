@@ -1,4 +1,4 @@
-//! Explorer Lite
+//! "Native" file manager for Windows.
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
