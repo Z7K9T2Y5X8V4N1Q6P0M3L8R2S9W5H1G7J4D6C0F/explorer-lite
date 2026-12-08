@@ -130,6 +130,7 @@ impl HookGuard {
 }
 
 /// Returns `true` on Windows 10 (`10.0.<22000`) via `ntdll!RtlGetVersion`, skipping Windows 11 (`>= 22000`).
+///
 /// NOTE: Alternative approaches to shrink the Windows 11 address bar are omitted for now as they cause abnormal icon heights.
 fn is_windows_10() -> bool {
     let Ok(ntdll) = (unsafe { GetModuleHandleW(w!("ntdll.dll")) }) else {
@@ -159,26 +160,30 @@ fn ensure_module_loaded(module: PCWSTR) -> Result<HMODULE> {
 
 /// Installs and enables a process-wide inline detour (`retour`) for a Win32 API.
 ///
-/// How inline hooking works here:
-///   Unlike IAT patching (which only edits one DLL's private phonebook), `RawDetour` directly
-///   rewrites the first few bytes of the real Windows API's machine code to jump to `detour_fn`,
-///   affecting EVERY module in this process.
+/// # How inline hooking works here
 ///
-/// Steps:
-/// ├── 1. Early return if `slot` is already initialized (prevents double-hooking).
-/// ├── 2. Load the DLL (`ensure_module_loaded`) and look up the official API address (`GetProcAddress`),
-/// │      casting the placeholder function pointer to `*const ()` for `RawDetour`.
-/// ├── 3. `RawDetour::new(proc_addr, detour_fn)` (Prep work ONLY — does NOT patch the API yet!):
+/// Unlike IAT patching (which only edits one DLL's private phonebook), `RawDetour` directly
+/// rewrites the first few bytes of the real Windows API's machine code to jump to `detour_fn`,
+/// affecting EVERY module in this process.
+///
+/// # Steps
+///
+/// ```text
+/// ├── 1. Early return if slot is already initialized (prevents double-hooking).
+/// ├── 2. Load the DLL (ensure_module_loaded) and look up the official API address (GetProcAddress),
+/// │      casting the placeholder function pointer to *const () for RawDetour.
+/// ├── 3. RawDetour::new(proc_addr, detour_fn) (Prep work ONLY — does NOT patch the API yet!):
 /// │      - Copies the original function's leading machine code bytes as a backup.
 /// │      - Builds a "trampoline" (jump pad) in memory so our hook can still call the real API.
-/// │      - Prepares the `JMP detour_fn` patch, ready to be applied.
-/// ├── 4. Store `detour` into the global `OnceLock` (`slot.set`) BEFORE enabling:
-/// │      - Keeps `RawDetour` alive forever (if dropped locally, it would automatically undo the hook).
+/// │      - Prepares the JMP detour_fn patch, ready to be applied.
+/// ├── 4. Store detour into the global OnceLock (slot.set) BEFORE enabling:
+/// │      - Keeps RawDetour alive forever (if dropped locally, it would automatically undo the hook).
 /// │      - Prevents a multithreading race: if we enabled first, another thread could hit our hook
-/// │        before `slot` is filled and fail to find the trampoline!
-/// └── 5. Re-borrow via `slot.get()` and call `detour.enable()`:
-///        - Why `slot.get()`? Because `slot.set(detour)` moved ownership into the `OnceLock`,
-///          so the local `detour` variable is gone and we must borrow it back to activate the patch.
+/// │        before slot is filled and fail to find the trampoline!
+/// └── 5. Re-borrow via slot.get() and call detour.enable():
+///        - Why slot.get()? Because slot.set(detour) moved ownership into the OnceLock,
+///          so the local detour variable is gone and we must borrow it back to activate the patch.
+/// ```
 fn install_detour(
     module: PCWSTR,
     proc_name: PCSTR,
@@ -231,33 +236,39 @@ unsafe extern "system" fn disable_dwm_transitions_hook(
 
 /// Blocks access to Windows' theme shared memory (`\ThemeSection`) to force Classic Win32 UI.
 ///
-/// How it works:
-///   `NtOpenSection` (in `ntdll.dll`) is the last user-mode checkpoint before crossing into the
-///   Windows kernel (`syscall`) to open shared memory ("Sections").
-///   When this process starts, `uxtheme.dll` calls `NtOpenSection` to open a kernel section like:
-///     `\Sessions\1\Windows\ThemeSection` (which holds modern Windows visual styles).
-///   By returning `STATUS_ACCESS_DENIED` right at this gate, Windows thinks visual themes are
-///   unavailable and automatically falls back to raw Classic Win32 rendering — strictly inside
-///   this process without affecting the rest of the OS.
+/// # How it works
+///
+/// `NtOpenSection` (in `ntdll.dll`) is the last user-mode checkpoint before crossing into the
+/// Windows kernel (`syscall`) to open shared memory ("Sections").
+/// When this process starts, `uxtheme.dll` calls `NtOpenSection` to open a kernel section like:
+/// `\Sessions\1\Windows\ThemeSection` (which holds modern Windows visual styles).
+/// By returning `STATUS_ACCESS_DENIED` right at this gate, Windows thinks visual themes are
+/// unavailable and automatically falls back to raw Classic Win32 rendering — strictly inside
+/// this process without affecting the rest of the OS.
 ///
 /// Example of the nested kernel parameters when `uxtheme.dll` calls us:
 ///
-///   `object_attributes` (`OBJECT_ATTRIBUTES`)
-///    └──> `.ObjectName` (`UNICODE_STRING`)
-///          ├──> `.Length`: 64          (measured in BYTES! 32 UTF-16 chars * 2 bytes each)
-///          └──> `.Buffer`: 0x78...3000 -> `"\Sessions\1\Windows\ThemeSection"` (`*mut u16`)
+/// ```text
+/// object_attributes (OBJECT_ATTRIBUTES)
+///  └──> .ObjectName (UNICODE_STRING)
+///        ├──> .Length: 64          (measured in BYTES! 32 UTF-16 chars * 2 bytes each)
+///        └──> .Buffer: 0x78...3000 -> "\Sessions\1\Windows\ThemeSection" (*mut u16)
+/// ```
 ///
-/// Flow:
-/// ├── 1. Four-layer null/empty guard (`object_attributes` -> `ObjectName` -> `Buffer` -> `Length > 0`):
+/// # Flow
+///
+/// ```text
+/// ├── 1. Four-layer null/empty guard (object_attributes -> ObjectName -> Buffer -> Length > 0):
 /// │      Many system calls open unnamed sections and pass NULL pointers; skipping them prevents crashes.
-/// ├── 2. Convert `Length` from bytes to `u16` character count (`len = Length / 2`):
-/// │      - `from_raw_parts(ptr, len)` expects the count of `u16` elements, NOT bytes!
-/// │      - Because each UTF-16 char (`u16`) is 2 bytes (e.g., `"AB"` = 2 chars = 4 bytes), passing
-/// │        the raw byte `Length` directly would read twice as far and overflow out of bounds!
-/// │      - Dividing by 2 (e.g., 64 bytes / 2 = 32 chars) safely wraps `Buffer` into a `&[u16]` slice.
-/// ├── 3. If the name ends with `\ThemeSection` -> lie and return `STATUS_ACCESS_DENIED`.
+/// ├── 2. Convert Length from bytes to u16 character count (len = Length / 2):
+/// │      - from_raw_parts(ptr, len) expects the count of u16 elements, NOT bytes!
+/// │      - Because each UTF-16 char (u16) is 2 bytes (e.g., "AB" = 2 chars = 4 bytes), passing
+/// │        the raw byte Length directly would read twice as far and overflow out of bounds!
+/// │      - Dividing by 2 (e.g., 64 bytes / 2 = 32 chars) safely wraps Buffer into a &[u16] slice.
+/// ├── 3. If the name ends with \ThemeSection -> lie and return STATUS_ACCESS_DENIED.
 /// └── 4. For all other sections (e.g., fonts, normal shared memory) -> forward to the genuine
-///        `NtOpenSection` through `HOOK_NT_OPEN_SECTION`'s trampoline.
+///        NtOpenSection through HOOK_NT_OPEN_SECTION's trampoline.
+/// ```
 unsafe extern "system" fn hooked_nt_open_section(
     section_handle: *mut HANDLE,
     desired_access: u32,
@@ -287,12 +298,16 @@ unsafe extern "system" fn hooked_nt_open_section(
 
 /// Intercepts COM object creation (`CoCreateInstance`) to block modern menus and swap the search box.
 ///
-/// How COM hijacking works here:
-///   Explorer creates UI components (context menus, search box) by asking COM for a specific
-///   GUID/CLSID ("ID card"). Before forwarding, we pass `rclsid` through `resolve_clsid()`:
-///   ├──> Returns `None` -> lie with `CLASS_E_CLASSNOTAVAILABLE` (blocks modern menu, forces Classic UI).
-///   └──> Returns `Some(target_clsid)` -> forward `target_clsid` to the real `CoCreateInstance`
-///        (either swapped to the Classic search box CLSID by `resolve_clsid()`, or the original CLSID untouched).
+/// # How COM hijacking works here
+///
+/// Explorer creates UI components (context menus, search box) by asking COM for a specific
+/// GUID/CLSID ("ID card"). Before forwarding, we pass `rclsid` through `resolve_clsid()`:
+///
+/// ```text
+/// ├──> Returns None -> lie with CLASS_E_CLASSNOTAVAILABLE (blocks modern menu, forces Classic UI).
+/// └──> Returns Some(target_clsid) -> forward target_clsid to the real CoCreateInstance
+///      (either swapped to the Classic search box CLSID by resolve_clsid(), or the original CLSID untouched).
+/// ```
 unsafe extern "system" fn hooked_co_create_instance(
     rclsid: *const GUID,
     punk_outer: *mut c_void,
@@ -314,10 +329,11 @@ unsafe extern "system" fn hooked_co_create_instance(
 
 /// Intercepts COM class factory lookup (`CoGetClassObject`) — the second road to creating COM objects.
 ///
-/// Why hook this too?
-///   Some Windows components don't call `CoCreateInstance` directly; instead they fetch a class
-///   factory first via `CoGetClassObject`. Hooking both seals off every path so modern UI components
-///   cannot sneak through.
+/// # Why hook this too?
+///
+/// Some Windows components don't call `CoCreateInstance` directly; instead they fetch a class
+/// factory first via `CoGetClassObject`. Hooking both seals off every path so modern UI components
+/// cannot sneak through.
 unsafe extern "system" fn hooked_co_get_class_object(
     rclsid: *const GUID,
     dw_cls_context: u32,
@@ -339,13 +355,16 @@ unsafe extern "system" fn hooked_co_get_class_object(
 
 /// Decides whether a requested COM CLSID should be blocked, swapped, or allowed through.
 ///
-/// Rules:
-/// ├── `CLSID_IMMERSIVE_CONTEXT_MENU` / `CLSID_MODERN_MENU_HOST`
-/// │     -> Return `None` (block Win11 modern XAML context menus -> Explorer falls back to Classic Win32 menu).
-/// ├── `CLSID_SEARCH_BOX_IMMERSIVE`
-/// │     -> Swap to `&CLSID_SEARCH_BOX_CLASSIC` (replaces Windows modern search box with the classic Windows 7 one).
+/// # Rules
+///
+/// ```text
+/// ├── CLSID_IMMERSIVE_CONTEXT_MENU / CLSID_MODERN_MENU_HOST
+/// │     -> Return None (block Win11 modern XAML context menus -> Explorer falls back to Classic Win32 menu).
+/// ├── CLSID_SEARCH_BOX_IMMERSIVE
+/// │     -> Swap to &CLSID_SEARCH_BOX_CLASSIC (replaces Windows modern search box with the classic Windows 7 one).
 /// └── Any other CLSID (or null pointer)
-///       -> Return `Some(rclsid)` untouched so normal Windows features keep working.
+///       -> Return Some(rclsid) untouched so normal Windows features keep working.
+/// ```
 fn resolve_clsid(rclsid: *const GUID) -> Option<*const GUID> {
     if let Some(clsid) = unsafe { rclsid.as_ref() } {
         if *clsid == CLSID_IMMERSIVE_CONTEXT_MENU || *clsid == CLSID_MODERN_MENU_HOST {
@@ -378,24 +397,28 @@ unsafe extern "system" fn hooked_insert_menu_item_w(
 
 /// Strips the `MFT_OWNERDRAW` ("draw it myself") flag from menu items before forwarding to Windows.
 ///
-/// Why this is needed:
-///   Even after blocking Windows 10's modern Immersive Menu, Windows Shell still marks many menu
-///   items with `MFT_OWNERDRAW` so it can custom-draw oversized, padded modern-style menu rows
-///   (which look broken or bloated under Classic Theme). By quietly erasing that flag, Windows
-///   itself takes over painting every item with clean, uniform Classic Win32 styling.
+/// # Why this is needed
+///
+/// Even after blocking Windows 10's modern Immersive Menu, Windows Shell still marks many menu
+/// items with `MFT_OWNERDRAW` so it can custom-draw oversized, padded modern-style menu rows
+/// (which look broken or bloated under Classic Theme). By quietly erasing that flag, Windows
+/// itself takes over painting every item with clean, uniform Classic Win32 styling.
 ///
 /// Shared by both `SetMenuItemInfoW` and `InsertMenuItemW` (they have identical signatures).
 ///
-/// Flow:
-/// ├── 1. Grab the trampoline from `slot` to prepare calling the real Win32 API.
-/// ├── 2. Check if `lpmii` is non-null AND:
-/// │      - `(fMask & MIIM_FTYPE) != 0`: the caller is actually setting/updating the item's type field.
-/// │      - `(fType & MFT_OWNERDRAW) != 0`: the caller turned on the "owner-draw" bit.
+/// # Flow
+///
+/// ```text
+/// ├── 1. Grab the trampoline from slot to prepare calling the real Win32 API.
+/// ├── 2. Check if lpmii is non-null AND:
+/// │      - (fMask & MIIM_FTYPE) != 0: the caller is actually setting/updating the item's type field.
+/// │      - (fType & MFT_OWNERDRAW) != 0: the caller turned on the "owner-draw" bit.
 /// ├── 3. If both match:
-/// │      - Copy `*lpmii` onto the stack (`let mut mii = *mii`) because `lpmii` is read-only (`*const`).
-/// │      - Clear the owner-draw bit (`mii.fType.0 &= !MFT_OWNERDRAW.0`).
-/// │      - Pass our modified copy (`&raw const mii`) to the real API.
-/// └── 4. Otherwise -> forward the original `lpmii` untouched.
+/// │      - Copy *lpmii onto the stack (let mut mii = *mii) because lpmii is read-only (*const).
+/// │      - Clear the owner-draw bit (mii.fType.0 &= !MFT_OWNERDRAW.0).
+/// │      - Pass our modified copy (&raw const mii) to the real API.
+/// └── 4. Otherwise -> forward the original lpmii untouched.
+/// ```
 fn strip_owner_draw_and_forward(
     slot: &OnceLock<RawDetour>,
     hmenu: HMENU,
@@ -422,15 +445,19 @@ fn strip_owner_draw_and_forward(
 
 /// Hooks `GetSystemMetricsForDpi` ONLY inside `ExplorerFrame.dll` to shrink the bloated address bar.
 ///
-/// Why do this?
-///   Since Windows 10 1909, `ExplorerFrame.dll` asks for `SM_CYFIXEDFRAME` to add extra top/bottom
-///   padding to the address bar. We lie and return `0` ONLY to `ExplorerFrame.dll` to restore the
-///   compact Win7 height, while forwarding all other queries to the real Windows API.
+/// # Why do this?
 ///
-/// Steps:
-/// ├── 1. Look up and save the real `user32!GetSystemMetricsForDpi` address via `GetProcAddress`
+/// Since Windows 10 1909, `ExplorerFrame.dll` asks for `SM_CYFIXEDFRAME` to add extra top/bottom
+/// padding to the address bar. We lie and return `0` ONLY to `ExplorerFrame.dll` to restore the
+/// compact Win7 height, while forwarding all other queries to the real Windows API.
+///
+/// # Steps
+///
+/// ```text
+/// ├── 1. Look up and save the real user32!GetSystemMetricsForDpi address via GetProcAddress
 /// │      (our fallback so non-border queries still work normally).
-/// └── 2. Patch `ExplorerFrame.dll`'s IAT phonebook to point to `hooked_get_system_metrics_for_dpi`.
+/// └── 2. Patch ExplorerFrame.dll's IAT phonebook to point to hooked_get_system_metrics_for_dpi.
+/// ```
 fn install_explorer_frame_metrics_iat_hook() -> Result<()> {
     if ORIG_GET_SYSTEM_METRICS_FOR_DPI.get().is_none() {
         let user32 = ensure_module_loaded(w!("user32.dll"))?;

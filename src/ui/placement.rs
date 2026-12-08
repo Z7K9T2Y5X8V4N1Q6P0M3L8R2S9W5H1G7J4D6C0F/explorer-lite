@@ -14,25 +14,29 @@ const REG_SUBKEY: &str = "Software\\ExplorerLite";
 const REG_VALUE_NAME: &str = "WindowPlacement";
 
 /// Restores the saved `WINDOWPLACEMENT` from the registry while keeping the window hidden.
+///
 /// Returns the `SHOW_WINDOW_CMD` so the caller can reveal the window after layout is ready.
 ///
-/// How it works:
+/// # How it works
+///
+/// ```text
 /// │
 /// ├── 1. Read registry:
-/// │    └── Look for `HKCU\Software\ExplorerLite\WindowPlacement`.
-/// │        If missing (first run) or corrupted, safely fall back to default normal window (`SW_SHOW`).
+/// │    └── Look for HKCU\Software\ExplorerLite\WindowPlacement.
+/// │        If missing (first run) or corrupted, safely fall back to default normal window (SW_SHOW).
 /// │
 /// ├── 2. Anti-crash safety checks:
 /// │    ├── Size check: Must be EXACTLY 44 bytes to prevent out-of-bounds read crashes.
 /// │    └── Unaligned read: Copy bytes into a properly aligned struct to prevent CPU crashes.
 /// │
 /// └── 3. Steal show command & silence the API (Zero-Flicker Launch):
-///      ├── Cache whether the window was maximized (`SW_SHOWMAXIMIZED` vs `SW_SHOW`).
-///      ├── Hijack `wp.showCmd = SW_HIDE`:
-///      │   `SetWindowPlacement` has an annoying side effect—it immediately shows the window
-///      │   using whatever state was saved. Hijacking it to `SW_HIDE` forces Windows to resize
+///      ├── Cache whether the window was maximized (SW_SHOWMAXIMIZED vs SW_SHOW).
+///      ├── Hijack wp.showCmd = SW_HIDE:
+///      │   SetWindowPlacement has an annoying side effect—it immediately shows the window
+///      │   using whatever state was saved. Hijacking it to SW_HIDE forces Windows to resize
 ///      │   silently in the dark, preventing a blank/stuttering window flash before layout finishes.
 ///      └── Return the cached show command so the caller can reveal it later.
+/// ```
 pub fn restore_window_placement(hwnd: HWND) -> SHOW_WINDOW_CMD {
     let val = match RegKey::predef(HKEY_CURRENT_USER)
         .open_subkey(REG_SUBKEY)
@@ -78,16 +82,19 @@ pub fn restore_window_placement(hwnd: HWND) -> SHOW_WINDOW_CMD {
 
 /// Saves the window's current position, size, and maximized state to the registry.
 ///
-/// How it works:
+/// # How it works
+///
+/// ```text
 /// │
 /// ├── 1. Get window info:
 /// │    └── Ask Windows for current placement (coordinates, size, maximized state).
 /// │
 /// ├── 2. Open or create registry key:
-/// │    └── `create_subkey` opens the key if it exists, or automatically creates it on the first exit.
+/// │    └── create_subkey opens the key if it exists, or automatically creates it on the first exit.
 /// │
 /// └── 3. Save to registry:
-///      └── Write the struct as raw binary data to `WindowPlacement`.
+///      └── Write the struct as raw binary data to WindowPlacement.
+/// ```
 pub fn save_window_placement(hwnd: HWND) {
     let mut wp = WINDOWPLACEMENT {
         length: size_of::<WINDOWPLACEMENT>() as u32,

@@ -105,6 +105,7 @@ impl ShellBrowser {
     }
 
     /// Explicitly tears down `IExplorerBrowser` while its host window is still alive.
+    ///
     /// Must be called before `DestroyWindow(host_hwnd)` per Microsoft's COM contract.
     pub fn destroy(&mut self) {
         if let Some(cookie) = self.cookie.take()
@@ -233,25 +234,28 @@ fn is_control_panel(item: &IShellItem) -> bool {
 /// Checks whether a UTF-16 path (`haystack`) contains an ASCII substring (`needle`),
 /// ignoring ASCII case, with zero heap allocations.
 ///
-/// Why a sliding window is used instead of `==` or `to_string()`:
-///   1. Control Panel parsing paths from Windows vary in format (e.g. `::{26EE...}`,
-///      `::{26EE...}\0`, or nested `::{26EE...}\::{21EC...}`), so exact `==` won't work.
-///   2. Converting `PWSTR` -> `String` -> `lowercase` allocates twice on every navigation.
-///      Comparing `&[u16]` against ASCII `&[u8]` directly avoids all Rust heap allocations.
+/// # Why a sliding window is used instead of `==` or `to_string()`
 ///
-/// How the matching flow works (e.g. haystack = `::{26EE0668-...}`, needle = `26ee0668-...`):
+/// 1. Control Panel parsing paths from Windows vary in format (e.g. `::{26EE...}`,
+///    `::{26EE...}\0`, or nested `::{26EE...}\::{21EC...}`), so exact `==` won't work.
+/// 2. Converting `PWSTR` -> `String` -> `lowercase` allocates twice on every navigation.
+///    Comparing `&[u16]` against ASCII `&[u8]` directly avoids all Rust heap allocations.
+///
+/// ```text
+/// How the matching flow works (e.g. haystack = ::{26EE0668-...}, needle = 26ee0668-...):
 /// │
-/// ├── 1. `windows(needle.len())` cuts 36-char chunks one step at a time
-/// │    └──> If `haystack.len() < 36` (e.g. `C:\Windows`), it never enters -> returns `false`
+/// ├── 1. windows(needle.len()) cuts 36-char chunks one step at a time
+/// │    └──> If haystack.len() < 36 (e.g. C:\Windows), it never enters -> returns false
 /// │
-/// ├── 2. `.any()` drives the sliding window from left to right
-/// │    ├──> Window 0 (`::{26EE...`): `.zip(needle)` pairs 1:1, `:` != `2` -> `.all()` returns `false`
-/// │    │    └──> `.any()` gets `false`, telling `windows` to slide right by 1 slot
-/// │    ├──> Window 1 (`:{26EE0...`), Window 2 (`{26EE06...`) -> mismatch, keep sliding right
-/// │    └──> Window 3 (`26EE0668-...`): all 36 chars fit in `u8` (`try_from`) and match `needle`
+/// ├── 2. .any() drives the sliding window from left to right
+/// │    ├──> Window 0 (::{26EE...): .zip(needle) pairs 1:1, : != 2 -> .all() returns false
+/// │    │    └──> .any() gets false, telling windows to slide right by 1 slot
+/// │    ├──> Window 1 (:{26EE0...), Window 2 ({26EE06...) -> mismatch, keep sliding right
+/// │    └──> Window 3 (26EE0668-...): all 36 chars fit in u8 (try_from) and match needle
 /// │
-/// └── 3. `.all()` returns `true` when all 36 pairs pass (non-ASCII > 255 fails `try_from`)
-///      └──> `.any()` immediately short-circuits and returns `true` (Control Panel matched)
+/// └── 3. .all() returns true when all 36 pairs pass (non-ASCII > 255 fails try_from)
+///      └──> .any() immediately short-circuits and returns true (Control Panel matched)
+/// ```
 fn contains_ascii_ignore_case(haystack: &[u16], needle: &[u8]) -> bool {
     haystack.windows(needle.len()).any(|needle_len_wchar| {
         needle_len_wchar

@@ -189,21 +189,24 @@ fn measure_rebar_height(rebar: HWND) -> i32 {
 /// Walks through all controls inside `parent` to find the first one whose class name
 /// matches `target` (e.g. `"ReBarWindow32"`, ignoring upper/lower case).
 ///
-/// How the search works:
+/// # How the search works
+///
+/// ```text
 /// │
-/// ├── 1. Grab the first child of `parent` (`GW_CHILD`)
-/// │    └──> No children inside? `GW_CHILD` gives `HWND(0)` -> `while` skips -> `return None`
+/// ├── 1. Grab the first child of parent (GW_CHILD)
+/// │    └──> No children inside? GW_CHILD gives HWND(0) -> while skips -> return None
 /// │
-/// ├── 2. Check if this child's class name matches `target`
-/// │    ├──> Match! -> `return Some(child)` right away
-/// │    └──> No match -> dig down into this child's own children (`find_child_by_class(child, target)`)
-/// │         ├──> Found inside -> pass `Some(found)` all the way back up
-/// │         └──> Hit bottom with nothing found (returns `None`) -> move on to step 3
+/// ├── 2. Check if this child's class name matches target
+/// │    ├──> Match! -> return Some(child) right away
+/// │    └──> No match -> dig down into this child's own children (find_child_by_class(child, target))
+/// │         ├──> Found inside -> pass Some(found) all the way back up
+/// │         └──> Hit bottom with nothing found (returns None) -> move on to step 3
 /// │
-/// ├── 3. Jump to the next sibling at the same level (`GW_HWNDNEXT`) and repeat step 2
+/// ├── 3. Jump to the next sibling at the same level (GW_HWNDNEXT) and repeat step 2
 /// │
-/// └── 4. All siblings checked (`GW_HWNDNEXT` gives `HWND(0)`)
-///      └──> `while` loop exits -> falls through to `return None` (completely done)
+/// └── 4. All siblings checked (GW_HWNDNEXT gives HWND(0))
+///      └──> while loop exits -> falls through to return None (completely done)
+/// ```
 ///
 /// NOTE: Compares each `u16` char directly with `target`'s ASCII bytes (`<= 0x7F` makes sure
 /// non-ASCII chars don't falsely match) so we don't have to create a `String` for every control.
@@ -244,43 +247,49 @@ impl SubclassState {
     /// Locates, hooks, and caches the `ReBarWindow32` address bar inside `dlg_hwnd`.
     ///
     /// # The Nesting Layout
+    ///
     /// Common File Dialog controls are deeply nested:
     ///
-    /// `dlg_hwnd` (Root Dialog Window)
+    /// ```text
+    /// dlg_hwnd (Root Dialog Window)
     /// │
-    /// ├── [`top_hwnd`] (Immediate child under `dlg_hwnd`) <── KEPT VISIBLE (Whitelisted)
+    /// ├── [top_hwnd] (Immediate child under dlg_hwnd) <── KEPT VISIBLE (Whitelisted)
     /// │     └── ...
-    /// │           └── [`rebar_hwnd`] (`ReBarWindow32`) <── Actual address bar
+    /// │           └── [rebar_hwnd] (ReBarWindow32) <── Actual address bar
     /// │                 └── Address Band Root (Toolbar containing the Refresh button)
     /// │
-    /// ├── [Hidden Clutter] (`ListView` / file thumbnails) <── Forced `SW_HIDE`
-    /// ├── [Hidden Clutter] (Search bar / navigation pane) <── Forced `SW_HIDE`
-    /// └── [Hidden Clutter] (OK / Cancel / Help buttons)   <── Forced `SW_HIDE`
+    /// ├── [Hidden Clutter] (ListView / file thumbnails) <── Forced SW_HIDE
+    /// ├── [Hidden Clutter] (Search bar / navigation pane) <── Forced SW_HIDE
+    /// └── [Hidden Clutter] (OK / Cancel / Help buttons)   <── Forced SW_HIDE
+    /// ```
     ///
-    /// # Execution Flow & The Two HWNDs:
+    /// # Execution Flow & The Two HWNDs
+    ///
+    /// ```text
     /// │
-    /// ├── 1. Cache Check (`if self.rebar_hwnd.0.is_null()`)
+    /// ├── 1. Cache Check (if self.rebar_hwnd.0.is_null())
     /// │    ├── Hit: HWNDs already cached -> skips searching entirely -> instant 0ms return.
     /// │    └── Miss: First run -> proceeds to step 2 to do the heavy tree scan.
     /// │
-    /// ├── 2. Locate `rebar_hwnd`:
-    /// │    Searches the control tree for `"ReBarWindow32"`. We need this handle directly
-    /// │    to measure its real physical pixel height (`measure_rebar_height`) for clipping.
+    /// ├── 2. Locate rebar_hwnd:
+    /// │    Searches the control tree for "ReBarWindow32". We need this handle directly
+    /// │    to measure its real physical pixel height (measure_rebar_height) for clipping.
     /// │
-    /// ├── 3. Trace `top_hwnd`:
-    /// │    Walks up the parent chain until reaching the immediate child of `dlg_hwnd`.
-    /// │    Later, `isolate_rebar_only` runs a loop to hide all direct children of `dlg_hwnd`.
-    /// │    We save `top_hwnd` to serve as a whitelist check (`if child != top`), ensuring
+    /// ├── 3. Trace top_hwnd:
+    /// │    Walks up the parent chain until reaching the immediate child of dlg_hwnd.
+    /// │    Later, isolate_rebar_only runs a loop to hide all direct children of dlg_hwnd.
+    /// │    We save top_hwnd to serve as a whitelist check (if child != top), ensuring
     /// │    the loop skips the entire branch that contains our address bar.
     /// │
-    /// ├── 4. Store Cache (`self.rebar_hwnd = rebar; self.top_hwnd = top;`):
+    /// ├── 4. Store Cache (self.rebar_hwnd = rebar; self.top_hwnd = top;):
     /// │    Dragging or resizing the host window bombards this procedure with dozens of
-    /// │    `WM_WINDOWPOSCHANGED` messages per second. Writing these two fields saves the
+    /// │    WM_WINDOWPOSCHANGED messages per second. Writing these two fields saves the
     /// │    resolved handles in state permanently. This turns what would be an expensive,
     /// │    lag-inducing recursive search on every resize frame into a single pointer read.
     /// │
     /// └── 5. Subclass Address Band:
-    ///      Hooks into `"Address Band Root"` to hijack the `0x0066` refresh button clicks.
+    ///      Hooks into "Address Band Root" to hijack the 0x0066 refresh button clicks.
+    /// ```
     fn setup_address_bar(&mut self, dlg_hwnd: HWND) -> Option<(HWND, HWND)> {
         if self.rebar_hwnd.0.is_null() {
             let rebar = find_child_by_class(dlg_hwnd, "ReBarWindow32")?;

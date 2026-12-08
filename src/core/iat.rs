@@ -16,30 +16,32 @@ use windows::core::Result;
 /// Replaces a DLL's imported function address with our own function (IAT Hooking).
 ///
 /// Think of a DLL's IAT (Import Address Table) as its private "phonebook":
-///   Whenever `ExplorerFrame.dll` wants to call a Windows API, it looks up the address in this phonebook.
-///   Instead of breaking the real Windows API globally (like `retour` does, which would break other
-///   windows/dialogs), we sneak into `ExplorerFrame.dll`'s private phonebook and swap the number
-///   ONLY for this DLL.
+/// Whenever `ExplorerFrame.dll` wants to call a Windows API, it looks up the address in this phonebook.
+/// Instead of breaking the real Windows API globally (like `retour` does, which would break other
+/// windows/dialogs), we sneak into `ExplorerFrame.dll`'s private phonebook and swap the number
+/// ONLY for this DLL.
 ///
-/// How we walk through the DLL in memory to find the phonebook:
+/// # How we walk through the DLL in memory to find the phonebook
 ///
-/// `module` -> cast to `*mut u8` (`base`)
-/// │   Why `u8`? `ptr.add(n)` moves by `n * size_of::<self_type>()`.
-/// │   With `u8` (1 byte), `base.add(rva)` moves by exact bytes: `base + rva`.
+/// ```text
+/// module -> cast to *mut u8 (base)
+/// │   Why u8? ptr.add(n) moves by n * size_of::<self_type>().
+/// │   With u8 (1 byte), base.add(rva) moves by exact bytes: base + rva.
 /// │
 /// ├── 1. Check the front door (Make sure it's a real 64-bit Windows DLL)
-/// │    ├──> `base + 0`        -> Old DOS header: check "MZ" magic & get `e_lfanew` (signpost to NT header)
-/// │    └──> `base + e_lfanew` -> Modern NT header: check "PE\0\0" magic
+/// │    ├──> base + 0        -> Old DOS header: check "MZ" magic & get e_lfanew (signpost to NT header)
+/// │    └──> base + e_lfanew -> Modern NT header: check "PE\0\0" magic
 /// │
-/// ├── 2. Check the "Normal Phonebook" (Standard Imports, slot 1 (`IMAGE_DIRECTORY_ENTRY_IMPORT`) in `DataDirectory`)
-/// │    └──> Loop through each imported DLL card (`desc.add(1)` jumps `1 * size_of::<IMAGE_IMPORT_DESCRIPTOR>() = 20` bytes)
-/// │         until we hit an empty card (`Name == 0`):
-/// │         ├──> `OriginalFirstThunk` -> Read-only list of function NAMES (used to find who we want)
-/// │         └──> `FirstThunk`         -> Live list of function ADDRESSES (where we actually swap the pointer)
+/// ├── 2. Check the "Normal Phonebook" (Standard Imports, slot 1 (IMAGE_DIRECTORY_ENTRY_IMPORT) in DataDirectory)
+/// │    └──> Loop through each imported DLL card (desc.add(1) jumps 1 * size_of::<IMAGE_IMPORT_DESCRIPTOR>() = 20 bytes)
+/// │         until we hit an empty card (Name == 0):
+/// │         ├──> OriginalFirstThunk -> Read-only list of function NAMES (used to find who we want)
+/// │         └──> FirstThunk         -> Live list of function ADDRESSES (where we actually swap the pointer)
 /// │
-/// └── 3. Check the "Lazy-Load Phonebook" (Delay-Load Imports, slot 13 (`IMAGE_DIRECTORY_ENTRY_DELAY_IMPORT`) in `DataDirectory`)
+/// └── 3. Check the "Lazy-Load Phonebook" (Delay-Load Imports, slot 13 (IMAGE_DIRECTORY_ENTRY_DELAY_IMPORT) in DataDirectory)
 ///      └──> Same idea, for DLLs that Windows loads lazily on first click instead of at startup.
 ///           Patching both ensures nothing slips past our hook.
+/// ```
 pub fn patch_import_by_name(
     module: HMODULE,
     target_proc: &CStr,
@@ -102,37 +104,42 @@ pub fn patch_import_by_name(
 ///
 /// Both lists are rows of 8-byte `IMAGE_THUNK_DATA64` slots (a union that reuses the same 8-byte slot
 /// to hold either an offset or a live address). Moving either pointer with `.add(1)` advances by:
-///   `1 * size_of::<IMAGE_THUNK_DATA64>() = 8 bytes` (exact 1-to-1 sync between both tables).
+/// `1 * size_of::<IMAGE_THUNK_DATA64>() = 8 bytes` (exact 1-to-1 sync between both tables).
 ///
 /// Example layout of what the paired tables might look like in memory:
 ///
-///   `name_entry` (INT - Read-only names)                 `thunk_entry` (IAT - Live jump addresses)
-///   ┌──────────────────────────────────────────────┐     ┌───────────────────────────────────────────────┐
-///   │ Slot 0: offset -> "`CreateWindowExW`"        │     │ Slot 0: 0x7FFF... (Real Windows addr, keep)   │
-///   ├──────────────────────────────────────────────┤     ├───────────────────────────────────────────────┤
-///   │ Slot 1: ordinal (ID #42, no string name)     │     │ Slot 1: 0x7FFF... (Skipped, not by name)      │
-///   ├──────────────────────────────────────────────┤     ├───────────────────────────────────────────────┤
-///   │ Slot 2: offset -> "`GetSystemMetricsForDpi`" │ ->  │ Slot 2: MATCH! Overwrite with `replacement`   │
-///   ├──────────────────────────────────────────────┤     ├───────────────────────────────────────────────┤
-///   │ Slot 3: offset -> "`DestroyWindow`"          │     │ Slot 3: 0x7FFF... (Real Windows addr, keep)   │
-///   ├──────────────────────────────────────────────┤     ├───────────────────────────────────────────────┤
-///   │ Slot 4: 0 (All zeros = End of list)          │     │ Slot 4: 0                                     │
-///   └──────────────────────────────────────────────┘     └───────────────────────────────────────────────┘
+/// ```text
+/// name_entry (INT - Read-only names)                   thunk_entry (IAT - Live jump addresses)
+/// ┌──────────────────────────────────────────────┐     ┌───────────────────────────────────────────────┐
+/// │ Slot 0: offset -> "CreateWindowExW"          │     │ Slot 0: 0x7FFF... (Real Windows addr, keep)   │
+/// ├──────────────────────────────────────────────┤     ├───────────────────────────────────────────────┤
+/// │ Slot 1: ordinal (ID #42, no string name)     │     │ Slot 1: 0x7FFF... (Skipped, not by name)      │
+/// ├──────────────────────────────────────────────┤     ├───────────────────────────────────────────────┤
+/// │ Slot 2: offset -> "GetSystemMetricsForDpi"   │ ->  │ Slot 2: MATCH! Overwrite with replacement     │
+/// ├──────────────────────────────────────────────┤     ├───────────────────────────────────────────────┤
+/// │ Slot 3: offset -> "DestroyWindow"            │     │ Slot 3: 0x7FFF... (Real Windows addr, keep)   │
+/// ├──────────────────────────────────────────────┤     ├───────────────────────────────────────────────┤
+/// │ Slot 4: 0 (All zeros = End of list)          │     │ Slot 4: 0                                     │
+/// └──────────────────────────────────────────────┘     └───────────────────────────────────────────────┘
+/// ```
 ///
-/// Inside the loop:
+/// # Inside the loop
+///
+/// ```text
 /// ├── 1. Value == 0 -> Reached the end of the list, stop!
-/// ├── 2. Check `(ordinal_or_rva & IMAGE_ORDINAL_FLAG64) == 0`:
-/// │      - If it matches `IMAGE_ORDINAL_FLAG64` (!= 0), this import is by numeric ID (ordinal), NOT a name.
+/// ├── 2. Check (ordinal_or_rva & IMAGE_ORDINAL_FLAG64) == 0:
+/// │      - If it matches IMAGE_ORDINAL_FLAG64 (!= 0), this import is by numeric ID (ordinal), NOT a name.
 /// │      - If it equals 0, it did NOT match the ordinal flag -> so it is guaranteed to be an RVA offset
 /// │        pointing to a function name!
-/// ├── 3. Read the name string at `base + (ordinal_or_rva * size_of::<u8>())`:
-/// │      - Directly dereferencing `*import_by_name` would copy the struct by value and truncate the
-/// │        `[i8; 1]` C flexible array down to just 1 byte.
-/// │      - Doing `&raw const (*import_by_name).Name` (deref then take raw pointer back) tells Rust we only
-/// │        want the starting address of the `Name` field without copying or truncating it, so `CStr::from_ptr`
-/// │        can freely read past the fake 1-byte length all the way to the `\0` terminator.
-/// ├── 4. If `current_proc == target_proc` -> call `overwrite_thunk()` to swap `thunk_entry` with our hook.
-/// └── 5. Advance both `name_entry` and `thunk_entry` by `.add(1)` (+8 bytes) to check the next function.
+/// ├── 3. Read the name string at base + (ordinal_or_rva * size_of::<u8>()):
+/// │      - Directly dereferencing *import_by_name would copy the struct by value and truncate the
+/// │        [i8; 1] C flexible array down to just 1 byte.
+/// │      - Doing &raw const (*import_by_name).Name (deref then take raw pointer back) tells Rust we only
+/// │        want the starting address of the Name field without copying or truncating it, so CStr::from_ptr
+/// │        can freely read past the fake 1-byte length all the way to the \0 terminator.
+/// ├── 4. If current_proc == target_proc -> call overwrite_thunk() to swap thunk_entry with our hook.
+/// └── 5. Advance both name_entry and thunk_entry by .add(1) (+8 bytes) to check the next function.
+/// ```
 fn patch_thunk_table(
     base: *const u8,
     names_rva: u32,
@@ -170,13 +177,17 @@ fn patch_thunk_table(
 
 /// Unlocks a read-only IAT slot, writes our hook function address into it, and locks it back up.
 ///
-/// Why `VirtualProtect`?
-///   Windows locks IAT memory as read-only for security. Writing to it directly causes a crash.
+/// # Why `VirtualProtect`?
 ///
-/// Steps:
-/// ├── 1. Temporarily set memory to `PAGE_READWRITE`, saving the old lock type in `old_protect`.
-/// ├── 2. Overwrite the 8-byte slot with our function's address (`replacement as u64`).
-/// └── 3. Restore `old_protect` immediately so memory looks clean and normal again.
+/// Windows locks IAT memory as read-only for security. Writing to it directly causes a crash.
+///
+/// # Steps
+///
+/// ```text
+/// ├── 1. Temporarily set memory to PAGE_READWRITE, saving the old lock type in old_protect.
+/// ├── 2. Overwrite the 8-byte slot with our function's address (replacement as u64).
+/// └── 3. Restore old_protect immediately so memory looks clean and normal again.
+/// ```
 fn overwrite_thunk(slot: *mut IMAGE_THUNK_DATA64, replacement: *const ()) -> Result<()> {
     let mut old_protect = PAGE_PROTECTION_FLAGS::default();
     unsafe {

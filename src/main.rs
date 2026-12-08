@@ -114,44 +114,48 @@ impl AppController {
 
     /// Keeps the top address bar (`IFileDialog`) and bottom file view (`IExplorerBrowser`) in sync.
     ///
-    /// Why echo suppression is needed:
-    ///   Both `IFileDialog` and `IExplorerBrowser` cannot distinguish between user-driven navigation
-    ///   and programmatic calls (`SetFolder` / `BrowseToObject`). They unconditionally fire
-    ///   `OnFolderChange` / `OnNavigationComplete` whenever a folder change finishes.
-    ///   Without suppression, they would ping-pong each other into an infinite loop:
-    ///   `AddressBar` -> `ShellBrowser` -> `AddressBar` -> `ShellBrowser`...
+    /// # Why echo suppression is needed
+    ///
+    /// Both `IFileDialog` and `IExplorerBrowser` cannot distinguish between user-driven navigation
+    /// and programmatic calls (`SetFolder` / `BrowseToObject`). They unconditionally fire
+    /// `OnFolderChange` / `OnNavigationComplete` whenever a folder change finishes.
+    /// Without suppression, they would ping-pong each other into an infinite loop:
+    /// `AddressBar` -> `ShellBrowser` -> `AddressBar` -> `ShellBrowser`...
     ///
     /// The synchronization flow is split into two routes:
     ///
+    /// ```text
     /// Route 1: User navigates from the top address bar (typing a path / clicking breadcrumbs)
     /// │
-    /// ├── 1. `IFileDialog` fires `OnFolderChange`
-    /// │    └──> Push `AddressBarNavigated` + post `WM_APP_EVENT`
+    /// ├── 1. IFileDialog fires OnFolderChange
+    /// │    └──> Push AddressBarNavigated + post WM_APP_EVENT
     /// │
-    /// ├── 2. `drain_events` handles `AddressBarNavigated` (no same-folder check, so clicking the
+    /// ├── 2. drain_events handles AddressBarNavigated (no same-folder check, so clicking the
     /// │    │ current breadcrumb still reloads the view like native Explorer)
-    /// │    ├──> Update `current_folder` and call `shell_browser.browse_to_item()`
-    /// │    └──> `IExplorerBrowser` finishes navigating and fires `OnNavigationComplete` (echo)
+    /// │    ├──> Update current_folder and call shell_browser.browse_to_item()
+    /// │    └──> IExplorerBrowser finishes navigating and fires OnNavigationComplete (echo)
     /// │
-    /// └── 3. Echo enters `drain_events` as `ShellBrowserNavigated`
-    ///      └──> `is_current_folder()` == true -> continue / drop (sync complete)
+    /// └── 3. Echo enters drain_events as ShellBrowserNavigated
+    ///      └──> is_current_folder() == true -> continue / drop (sync complete)
+    /// ```
     ///
-    ///
+    /// ```text
     /// Route 2: User navigates from the bottom file view (double-clicking / tree / Back & Forward)
     /// │
-    /// ├── 1. `IExplorerBrowser` fires `OnNavigationComplete`
-    /// │    └──> Push `ShellBrowserNavigated` + post `WM_APP_EVENT`
+    /// ├── 1. IExplorerBrowser fires OnNavigationComplete
+    /// │    └──> Push ShellBrowserNavigated + post WM_APP_EVENT
     /// │
-    /// ├── 2. `drain_events` handles `ShellBrowserNavigated`
-    /// │    ├──> `is_current_folder()` == true  -> continue / drop (suppresses echo / same-folder)
-    /// │    └──> `is_current_folder()` == false -> update `current_folder` and call `address_bar.set_folder()`
+    /// ├── 2. drain_events handles ShellBrowserNavigated
+    /// │    ├──> is_current_folder() == true  -> continue / drop (suppresses echo / same-folder)
+    /// │    └──> is_current_folder() == false -> update current_folder and call address_bar.set_folder()
     /// │
-    /// ├── 3. `set_folder()` performs passive sync
-    /// │    ├──> Store target in `ignore_next_folder` beforehand (cleared if `SetFolder` fails)
-    /// │    └──> Call `IFileDialog::SetFolder()`, which triggers `OnFolderChange` (echo)
+    /// ├── 3. set_folder() performs passive sync
+    /// │    ├──> Store target in ignore_next_folder beforehand (cleared if SetFolder fails)
+    /// │    └──> Call IFileDialog::SetFolder(), which triggers OnFolderChange (echo)
     /// │
-    /// └── 4. `OnFolderChange` handles the echo
-    ///      └──> Matches & clears `ignore_next_folder` -> swallowed immediately, never queued (sync complete)
+    /// └── 4. OnFolderChange handles the echo
+    ///      └──> Matches & clears ignore_next_folder -> swallowed immediately, never queued (sync complete)
+    /// ```
     fn drain_events(&mut self, hwnd: HWND) {
         let Some(queue) = self.events.clone() else {
             return;
@@ -250,34 +254,37 @@ impl WindowHandler for AppController {
 
     /// Lifecycle of the embedded `IFileOpenDialog`:
     ///
-    /// Startup: Why the host window stays hidden until `WM_APP_LAYOUT`
+    /// ```text
+    /// Startup: Why the host window stays hidden until WM_APP_LAYOUT
     /// │
-    /// ├── 1. `on_create` creates `ShellBrowser` & `AddressBar` (host window is still hidden)
-    /// │    └──> Posts `WM_APP_START_DIALOG`
+    /// ├── 1. on_create creates ShellBrowser & AddressBar (host window is still hidden)
+    /// │    └──> Posts WM_APP_START_DIALOG
     /// │
-    /// ├── 2. `WM_APP_START_DIALOG` calls `address_bar.show()`
-    /// │    └──> Blocks here inside `IFileOpenDialog`'s own message loop until the app closes
+    /// ├── 2. WM_APP_START_DIALOG calls address_bar.show()
+    /// │    └──> Blocks here inside IFileOpenDialog's own message loop until the app closes
     /// │
-    /// ├── 3. First `OnFolderChange` fires inside `show()` (dialog exists, not on screen yet)
-    /// │    └──> Turns dialog into `WS_CHILD`, embeds it into the hidden host, posts `WM_APP_LAYOUT`
+    /// ├── 3. First OnFolderChange fires inside show() (dialog exists, not on screen yet)
+    /// │    └──> Turns dialog into WS_CHILD, embeds it into the hidden host, posts WM_APP_LAYOUT
     /// │
-    /// └── 4. `WM_APP_LAYOUT` lays out both the address bar and file view
-    ///      └──> Calls `ShowWindow(SW_SHOW)` to reveal the finished window with no startup jump
+    /// └── 4. WM_APP_LAYOUT lays out both the address bar and file view
+    ///      └──> Calls ShowWindow(SW_SHOW) to reveal the finished window with no startup jump
+    /// ```
     ///
-    ///
-    /// Shutdown: Why closing goes through `WM_APP_START_DIALOG` instead of destroying right away
+    /// ```text
+    /// Shutdown: Why closing goes through WM_APP_START_DIALOG instead of destroying right away
     /// │
-    /// ├── 1. User clicks the Window Close button -> `on_close` catches `WM_CLOSE` (doesn't destroy host yet)
-    /// │    └──> Calls `address_bar.close()`, which sends `IDCANCEL` to the dialog
+    /// ├── 1. User clicks the Window Close button -> on_close catches WM_CLOSE (doesn't destroy host yet)
+    /// │    └──> Calls address_bar.close(), which sends IDCANCEL to the dialog
     /// │
-    /// ├── 2. `IFileOpenDialog` unblocks!
-    /// │    └──> `address_bar.show()` finishes, execution moves to the very next lines
+    /// ├── 2. IFileOpenDialog unblocks!
+    /// │    └──> address_bar.show() finishes, execution moves to the very next lines
     /// │
-    /// ├── 3. The lines right below `show()` clean up in order:
-    /// │    └──> Drops `address_bar` -> destroys `shell_browser` -> calls `DestroyWindow(hwnd)`
+    /// ├── 3. The lines right below show() clean up in order:
+    /// │    └──> Drops address_bar -> destroys shell_browser -> calls DestroyWindow(hwnd)
     /// │
-    /// └── 4. `WM_DESTROY` fires
-    ///      └──> `on_destroy` -> `MainWindow` posts `PostQuitMessage(0)` -> exit
+    /// └── 4. WM_DESTROY fires
+    ///      └──> on_destroy -> MainWindow posts PostQuitMessage(0) -> exit
+    /// ```
     fn on_app_message(&mut self, hwnd: HWND, msg: u32) {
         match msg {
             WM_APP_START_DIALOG => {
