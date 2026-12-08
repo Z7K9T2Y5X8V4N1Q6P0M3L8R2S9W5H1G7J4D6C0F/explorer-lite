@@ -11,6 +11,7 @@ use crate::core::hook::HookGuard;
 use crate::shell::appearance::WindowAppearance;
 use crate::shell::browser::{ShellBrowser, default_launch_folder};
 use crate::shell::dialog::{AddressBar, WM_APP_LAYOUT, WM_APP_REFRESH};
+use crate::ui::placement::{restore_window_placement, save_window_placement};
 use crate::ui::window::{MainWindow, WindowHandler};
 use std::collections::VecDeque;
 use std::rc::Rc;
@@ -19,7 +20,7 @@ use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::UpdateWindow;
 use windows::Win32::UI::Shell::{IShellItem, SICHINT_CANONICAL};
 use windows::Win32::UI::WindowsAndMessaging::{
-    DestroyWindow, GetClientRect, PostMessageW, SW_SHOW, ShowWindow, WM_APP,
+    DestroyWindow, GetClientRect, PostMessageW, ShowWindow, WM_APP,
 };
 use windows::core::{AgileReference, Result};
 
@@ -78,6 +79,7 @@ pub struct AppController {
     events: Option<EventQueue>,
     current_folder: Option<IShellItem>,
     appearance: WindowAppearance,
+    shown: bool,
 }
 
 impl AppController {
@@ -293,6 +295,10 @@ impl WindowHandler for AppController {
                 }
             }
             WM_APP_LAYOUT => {
+                // Restore saved placement on the first layout pass while still hidden so
+                // controls can be laid out at the restored size before the window appears.
+                let initial_show_cmd = (!self.shown).then(|| restore_window_placement(hwnd));
+
                 // Layout controls while the window is still hidden.
                 // Do NOT remove this: even though ShowWindow triggers a WM_SIZE anyway,
                 // doing it early here prevents the UI from visibly flashing on startup!
@@ -301,9 +307,12 @@ impl WindowHandler for AppController {
                     self.layout(rect.right - rect.left, rect.bottom - rect.top);
                 }
 
-                unsafe {
-                    let _ = ShowWindow(hwnd, SW_SHOW);
-                    let _ = UpdateWindow(hwnd);
+                if let Some(show_cmd) = initial_show_cmd {
+                    self.shown = true;
+                    unsafe {
+                        let _ = ShowWindow(hwnd, show_cmd);
+                        let _ = UpdateWindow(hwnd);
+                    }
                 }
             }
             WM_APP_EVENT => {
@@ -320,7 +329,10 @@ impl WindowHandler for AppController {
         }
     }
 
-    fn on_destroy(&mut self, _hwnd: HWND) {
+    fn on_destroy(&mut self, hwnd: HWND) {
+        if self.shown {
+            save_window_placement(hwnd);
+        }
         // Fallback cleanup: under normal exit, WM_APP_START_DIALOG already took the address bar.
         // This is just a safety net in case the window gets forcefully killed from outside.
         self.address_bar.take();

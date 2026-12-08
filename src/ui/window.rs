@@ -1,20 +1,24 @@
 //! Win32 window management and safe message routing.
 
-use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use crate::ui::dpi::{BASE_DPI, system_dpi, window_dpi};
+use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::Graphics::Gdi::{COLOR_WINDOW, HBRUSH};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    AdjustWindowRectEx, CREATESTRUCTW, CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW,
-    DestroyWindow, DispatchMessageW, GWLP_USERDATA, GetMessageW, GetSystemMetrics,
-    GetWindowLongPtrW, HCURSOR, HICON, IsWindow, MSG, PostQuitMessage, RegisterClassExW,
-    SM_CXSCREEN, SM_CYSCREEN, SetWindowLongPtrW, TranslateMessage, WM_APP, WM_CLOSE, WM_CREATE,
-    WM_DESTROY, WM_NCDESTROY, WM_SIZE, WNDCLASSEXW, WS_CLIPCHILDREN, WS_EX_APPWINDOW,
-    WS_EX_WINDOWEDGE, WS_OVERLAPPEDWINDOW,
+    CREATESTRUCTW, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, CreateWindowExW, DefWindowProcW,
+    DestroyWindow, DispatchMessageW, GWLP_USERDATA, GetMessageW, GetWindowLongPtrW, HCURSOR, HICON,
+    IsWindow, MINMAXINFO, MSG, PostQuitMessage, RegisterClassExW, SetWindowLongPtrW,
+    TranslateMessage, WM_APP, WM_CLOSE, WM_CREATE, WM_DESTROY, WM_GETMINMAXINFO, WM_NCDESTROY,
+    WM_SIZE, WNDCLASSEXW, WS_CLIPCHILDREN, WS_EX_APPWINDOW, WS_EX_WINDOWEDGE, WS_OVERLAPPEDWINDOW,
 };
 use windows::core::{PCWSTR, Result, w};
 
 const WINDOW_CLASS_NAME: PCWSTR = w!("ExplorerLiteWClass");
 const DEFAULT_WINDOW_TITLE: PCWSTR = w!("Explorer Lite");
+const DEFAULT_WINDOW_WIDTH: i32 = 1139;
+const DEFAULT_WINDOW_HEIGHT: i32 = 600;
+const BASE_MIN_TRACK_WIDTH: i32 = 161;
+const BASE_MIN_TRACK_HEIGHT: i32 = 243;
 
 /// Represents state and callbacks associated with a Win32 window.
 pub trait WindowHandler {
@@ -70,26 +74,12 @@ impl<H: WindowHandler + 'static> MainWindow<H> {
             let _ = RegisterClassExW(&raw const wnd_class);
         }
 
-        let screen_w = unsafe { GetSystemMetrics(SM_CXSCREEN) };
-        let screen_h = unsafe { GetSystemMetrics(SM_CYSCREEN) };
-
-        let initial_width = (screen_w * 3 / 4).max(640);
-        let initial_height = (screen_h * 3 / 4).max(480);
-        let pos_x = (screen_w - initial_width) / 2;
-        let pos_y = (screen_h - initial_height) / 2;
+        let dpi = system_dpi();
+        let default_width = DEFAULT_WINDOW_WIDTH * dpi / BASE_DPI;
+        let default_height = DEFAULT_WINDOW_HEIGHT * dpi / BASE_DPI;
 
         let style = WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN;
         let ex_style = WS_EX_APPWINDOW | WS_EX_WINDOWEDGE;
-
-        let mut rect = RECT {
-            left: 0,
-            top: 0,
-            right: initial_width,
-            bottom: initial_height,
-        };
-        unsafe {
-            let _ = AdjustWindowRectEx(&raw mut rect, style, false, ex_style);
-        }
 
         // Pin the handler on the heap so its memory address stays stable, then pass its
         // raw pointer to CreateWindowExW via lpCreateParams. It will be picked up inside
@@ -103,10 +93,10 @@ impl<H: WindowHandler + 'static> MainWindow<H> {
                 WINDOW_CLASS_NAME,
                 DEFAULT_WINDOW_TITLE,
                 style,
-                pos_x,
-                pos_y,
-                rect.right - rect.left,
-                rect.bottom - rect.top,
+                CW_USEDEFAULT,
+                CW_USEDEFAULT,
+                default_width,
+                default_height,
                 None,
                 None,
                 Some(hinstance),
@@ -147,6 +137,14 @@ impl<H: WindowHandler + 'static> MainWindow<H> {
         wparam: WPARAM,
         lparam: LPARAM,
     ) -> LRESULT {
+        if msg == WM_GETMINMAXINFO {
+            let mmi = unsafe { &mut *(lparam.0 as *mut MINMAXINFO) };
+            let dpi = window_dpi(hwnd);
+            mmi.ptMinTrackSize.x = (BASE_MIN_TRACK_WIDTH * dpi + BASE_DPI / 2) / BASE_DPI;
+            mmi.ptMinTrackSize.y = (BASE_MIN_TRACK_HEIGHT * dpi + BASE_DPI / 2) / BASE_DPI;
+            return LRESULT(0);
+        }
+
         if msg == WM_CREATE {
             let create_struct = unsafe { &*(lparam.0 as *const CREATESTRUCTW) };
             let handler_ptr = create_struct.lpCreateParams.cast::<H>();

@@ -1,5 +1,6 @@
 //! Embedded `IFileOpenDialog` used as the top address bar.
 
+use crate::ui::dpi::{BASE_DPI, window_dpi};
 use std::cell::Cell;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -8,7 +9,6 @@ use windows::Win32::Graphics::Gdi::{CreateRectRgn, DeleteObject, SetWindowRgn};
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
 use windows::Win32::System::Ole::IOleWindow;
 use windows::Win32::UI::Controls::{NMHDR, RBN_HEIGHTCHANGE};
-use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
 use windows::Win32::UI::Shell::{
     DefSubclassProc, FDE_OVERWRITE_RESPONSE, FDE_SHAREVIOLATION_RESPONSE, FDEOR_DEFAULT,
@@ -169,11 +169,6 @@ impl AddressBar {
         }
         false
     }
-}
-
-fn window_dpi(hwnd: HWND) -> i32 {
-    let dpi = unsafe { GetDpiForWindow(hwnd) };
-    if dpi == 0 { 96 } else { dpi as i32 }
 }
 
 fn measure_rebar_height(rebar: HWND) -> i32 {
@@ -571,7 +566,7 @@ unsafe extern "system" fn dlg_subclass_proc(
                     // Intentionally give it a full 500 logical pixels of height to coax the system dialog
                     // into laying out the top ReBar address bar properly; the extra bottom half gets
                     // clipped away in WM_WINDOWPOSCHANGED with SetWindowRgn.
-                    wp.cy = 500 * window_dpi(host_hwnd) / 96;
+                    wp.cy = 500 * window_dpi(host_hwnd) / BASE_DPI;
                     // Push it to the very bottom of the host's child controls so it doesn't cover the host's own UI.
                     wp.hwndInsertAfter = HWND_BOTTOM;
                     // Clear the no-move / no-size / no-zorder flags so we take over everything—
