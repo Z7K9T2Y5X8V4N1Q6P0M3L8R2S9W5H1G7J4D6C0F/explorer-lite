@@ -3,7 +3,9 @@
 use crate::core::com::CoTaskMem;
 use windows::Win32::Foundation::{E_ABORT, HWND, RECT, S_OK};
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
-use windows::Win32::UI::Input::KeyboardAndMouse::GetFocus;
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetFocus, GetKeyState, VK_BACK, VK_CONTROL, VK_MENU, VK_SHIFT,
+};
 use windows::Win32::UI::Shell::Common::ITEMIDLIST;
 use windows::Win32::UI::Shell::{
     BHID_SFObject, EBO_ALWAYSNAVIGATE, EBO_NOBORDER, EBO_SHOWFRAMES, ExplorerBrowser,
@@ -14,7 +16,7 @@ use windows::Win32::UI::Shell::{
     SHGetKnownFolderItem, SIGDN_DESKTOPABSOLUTEPARSING,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    IsChild, MSG, WM_KEYDOWN, WM_KEYFIRST, WM_KEYLAST, WM_SYSKEYDOWN,
+    GetClassNameW, IsChild, MSG, WM_KEYDOWN, WM_KEYFIRST, WM_KEYLAST, WM_SYSKEYDOWN,
 };
 use windows::core::{GUID, PCWSTR, Ref, Result, implement, w};
 use winreg::RegKey;
@@ -162,12 +164,13 @@ impl ShellBrowser {
             }
         };
 
-        let focused = unsafe { GetFocus() };
-        let is_child = !focused.is_invalid() && unsafe { IsChild(view_hwnd, focused) }.as_bool();
-        if focused.is_invalid() || (focused != view_hwnd && !is_child) {
+        let focused_hwnd = unsafe { GetFocus() };
+        let is_child =
+            !focused_hwnd.is_invalid() && unsafe { IsChild(view_hwnd, focused_hwnd) }.as_bool();
+        if focused_hwnd.is_invalid() || (focused_hwnd != view_hwnd && !is_child) {
             if is_keydown {
                 log::debug!(
-                    "[accel] vk={:#x} focus mismatch: focused={focused:?}, view_hwnd={view_hwnd:?}, is_child={is_child}",
+                    "[accel] vk={:#x} focus mismatch: focused={focused_hwnd:?}, view_hwnd={view_hwnd:?}, is_child={is_child}",
                     msg.wParam.0
                 );
             }
@@ -177,12 +180,43 @@ impl ShellBrowser {
         let hr = unsafe { view.TranslateAccelerator(msg) };
         if is_keydown {
             log::debug!(
-                "[accel] vk={:#x} view_hwnd={view_hwnd:?} focused={focused:?} TranslateAccelerator hr={:#010x}",
+                "[accel] vk={:#x} view_hwnd={view_hwnd:?} focused={focused_hwnd:?} TranslateAccelerator hr={:#010x}",
                 msg.wParam.0,
                 hr.0
             );
         }
         hr == S_OK
+    }
+
+    /// Returns `true` if `msg` is a plain `Backspace` keydown while focus is in `IShellView`
+    /// and not inside an inline `Edit` control (such as `F2` rename).
+    #[must_use]
+    pub fn is_view_backspace(&self, msg: &MSG) -> bool {
+        let is_ctrl_pressed = unsafe { GetKeyState(VK_CONTROL.0 as i32) } < 0;
+        let is_alt_pressed = unsafe { GetKeyState(VK_MENU.0 as i32) } < 0;
+        let is_shift_pressed = unsafe { GetKeyState(VK_SHIFT.0 as i32) } < 0;
+
+        if msg.message != WM_KEYDOWN
+            || msg.wParam.0 != VK_BACK.0 as usize
+            || is_ctrl_pressed
+            || is_alt_pressed
+            || is_shift_pressed
+        {
+            return false;
+        }
+
+        let Ok(view): Result<IShellView> = (unsafe { self.browser.GetCurrentView() }) else {
+            return false;
+        };
+
+        let Ok(view_hwnd) = (unsafe { view.GetWindow() }) else {
+            return false;
+        };
+
+        let focused_hwnd = unsafe { GetFocus() };
+        !focused_hwnd.is_invalid()
+            && (focused_hwnd == view_hwnd || unsafe { IsChild(view_hwnd, focused_hwnd) }.as_bool())
+            && !is_edit_control(focused_hwnd)
     }
 
     /// Explicitly tears down `IExplorerBrowser` while its host window is still alive.
@@ -204,6 +238,16 @@ impl ShellBrowser {
     pub fn inner(&self) -> &IExplorerBrowser {
         &self.browser
     }
+}
+
+fn is_edit_control(hwnd: HWND) -> bool {
+    let mut buf = [0u16; 32];
+    let len = unsafe { GetClassNameW(hwnd, &mut buf) } as usize;
+    let class_name = &buf[..len];
+    class_name.len() == 4
+        && class_name.iter().zip(b"Edit").all(|(&class_name, target)| {
+            class_name <= 0x7F && (class_name as u8).eq_ignore_ascii_case(target)
+        })
 }
 
 /// Resolves the default startup folder following Windows Explorer's `LaunchTo` setting.

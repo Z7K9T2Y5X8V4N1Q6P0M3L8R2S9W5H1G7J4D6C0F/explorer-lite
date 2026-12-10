@@ -17,9 +17,12 @@ use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, PoisonError};
 use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::UpdateWindow;
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetKeyState, VK_CONTROL, VK_F5, VK_MENU, VK_SHIFT, VK_W,
+};
 use windows::Win32::UI::Shell::{IShellItem, SICHINT_CANONICAL};
 use windows::Win32::UI::WindowsAndMessaging::{
-    DestroyWindow, GetClientRect, MSG, PostMessageW, ShowWindow, WM_APP,
+    DestroyWindow, GetClientRect, MSG, PostMessageW, ShowWindow, WM_APP, WM_CLOSE, WM_KEYDOWN,
 };
 use windows::core::{AgileReference, Result};
 
@@ -362,10 +365,50 @@ impl WindowHandler for AppController {
         self.address_bar.take();
     }
 
-    fn translate_accelerator(&self, msg: &MSG) -> bool {
-        self.shell_browser
-            .as_ref()
-            .is_some_and(|shell_browser| shell_browser.translate_accelerator(msg))
+    fn translate_accelerator(&self, hwnd: HWND, msg: &MSG) -> bool {
+        if msg.message == WM_KEYDOWN {
+            // `GetKeyState` sets the highest bit (sign bit) to 1 when a key is pressed down.
+            // Because the highest bit is the sign bit, any number with that bit set becomes a negative value.
+            // So `< 0` simply checks if the key is currently held down.
+            let is_ctrl_pressed = unsafe { GetKeyState(VK_CONTROL.0 as i32) } < 0;
+            let is_alt_pressed = unsafe { GetKeyState(VK_MENU.0 as i32) } < 0;
+            let is_shift_pressed = unsafe { GetKeyState(VK_SHIFT.0 as i32) } < 0;
+
+            if msg.wParam.0 == VK_F5.0 as usize
+                && !is_ctrl_pressed
+                && !is_alt_pressed
+                && !is_shift_pressed
+            {
+                if let Some(shell_browser) = self.shell_browser.as_ref()
+                    && let Err(err) = shell_browser.refresh()
+                {
+                    log::warn!("IShellView::Refresh failed: {err:?}");
+                }
+                return true;
+            }
+
+            if msg.wParam.0 == VK_W.0 as usize
+                && is_ctrl_pressed
+                && !is_alt_pressed
+                && !is_shift_pressed
+            {
+                let _ = unsafe { PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0)) };
+                return true;
+            }
+        }
+
+        if let Some(shell_browser) = self.shell_browser.as_ref() {
+            if shell_browser.translate_accelerator(msg) {
+                return true;
+            }
+            if shell_browser.is_view_backspace(msg) {
+                if let Some(address_bar) = self.address_bar.as_ref() {
+                    address_bar.go_back();
+                }
+                return true;
+            }
+        }
+        false
     }
 }
 

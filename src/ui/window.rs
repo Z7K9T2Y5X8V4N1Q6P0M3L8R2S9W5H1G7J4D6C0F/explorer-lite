@@ -44,7 +44,7 @@ pub trait WindowHandler {
     /// Called by the message loop before `TranslateMessage`/`DispatchMessageW`.
     ///
     /// Return `true` if the message was consumed as an accelerator and should not be dispatched.
-    fn translate_accelerator(&self, _msg: &MSG) -> bool {
+    fn translate_accelerator(&self, _hwnd: HWND, _msg: &MSG) -> bool {
         false
     }
 }
@@ -132,7 +132,7 @@ impl<H: WindowHandler + 'static> MainWindow<H> {
             while GetMessageW(&raw mut msg, None, 0, 0).as_bool() {
                 // Let the active shell view consume navigation/editing accelerators (e.g., Ctrl+C, F5, Delete)
                 // before normal character translation and dispatching to the focused window.
-                if !self.handler.translate_accelerator(&msg) {
+                if !self.handler.translate_accelerator(self.hwnd, &msg) {
                     let _ = TranslateMessage(&raw const msg);
                     DispatchMessageW(&raw const msg);
                 }
