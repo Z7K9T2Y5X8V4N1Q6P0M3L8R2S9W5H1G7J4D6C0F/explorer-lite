@@ -127,6 +127,22 @@ impl HookGuard {
             dwm_hook: Some(dwm_hook),
         })
     }
+
+    /// Installs only the thread-local DWM transition suppression hook on the current thread.
+    pub fn install_thread_dwm_hook() -> Result<Self> {
+        let dwm_hook = unsafe {
+            SetWindowsHookExW(
+                WH_CALLWNDPROC,
+                Some(disable_dwm_transitions_hook),
+                None,
+                GetCurrentThreadId(),
+            )?
+        };
+
+        Ok(Self {
+            dwm_hook: Some(dwm_hook),
+        })
+    }
 }
 
 /// Returns `true` on Windows 10 (`10.0.<22000`) via `ntdll!RtlGetVersion`, skipping Windows 11 (`>= 22000`).

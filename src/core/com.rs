@@ -3,6 +3,7 @@
 use windows::Win32::System::Com::{
     COINIT, COINIT_APARTMENTTHREADED, CoInitializeEx, CoTaskMemFree, CoUninitialize,
 };
+use windows::Win32::System::Ole::{OleInitialize, OleUninitialize};
 use windows::core::Result;
 
 /// Generic RAII guard for heap allocations returned by Windows COM APIs (`CoTaskMemAlloc`).
@@ -61,6 +62,30 @@ impl Drop for ComGuard {
     fn drop(&mut self) {
         unsafe {
             CoUninitialize();
+        }
+    }
+}
+
+/// RAII wrapper for initializing and uninitializing OLE (and STA COM) on the current thread.
+///
+/// Required on UI threads that host OLE drag-and-drop controls such as `IExplorerBrowser`.
+#[derive(Debug)]
+pub struct OleGuard {
+    _private: (),
+}
+
+impl OleGuard {
+    /// Initializes OLE and STA COM on the current thread.
+    pub fn new() -> Result<Self> {
+        unsafe { OleInitialize(None) }?;
+        Ok(Self { _private: () })
+    }
+}
+
+impl Drop for OleGuard {
+    fn drop(&mut self) {
+        unsafe {
+            OleUninitialize();
         }
     }
 }

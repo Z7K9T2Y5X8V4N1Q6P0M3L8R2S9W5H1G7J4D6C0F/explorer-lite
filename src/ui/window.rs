@@ -40,12 +40,19 @@ pub trait WindowHandler {
 
     /// Called when the window is about to be destroyed.
     fn on_destroy(&mut self, _hwnd: HWND) {}
+
+    /// Called by the message loop before `TranslateMessage`/`DispatchMessageW`.
+    ///
+    /// Return `true` if the message was consumed as an accelerator and should not be dispatched.
+    fn translate_accelerator(&self, _msg: &MSG) -> bool {
+        false
+    }
 }
 
 /// A safe wrapper around a top-level native Win32 window.
 pub struct MainWindow<H: WindowHandler> {
     hwnd: HWND,
-    _handler: Box<H>,
+    handler: Box<H>,
 }
 
 impl<H: WindowHandler + 'static> MainWindow<H> {
@@ -108,7 +115,7 @@ impl<H: WindowHandler + 'static> MainWindow<H> {
             hwnd,
             // Stores the handler right on ourselves so it lives and dies together with
             // MainWindow—Rust handles all the cleanup for us.
-            _handler: boxed_handler,
+            handler: boxed_handler,
         })
     }
 
@@ -123,8 +130,12 @@ impl<H: WindowHandler + 'static> MainWindow<H> {
         let mut msg = MSG::default();
         unsafe {
             while GetMessageW(&raw mut msg, None, 0, 0).as_bool() {
-                let _ = TranslateMessage(&raw const msg);
-                DispatchMessageW(&raw const msg);
+                // Let the active shell view consume navigation/editing accelerators (e.g., Ctrl+C, F5, Delete)
+                // before normal character translation and dispatching to the focused window.
+                if !self.handler.translate_accelerator(&msg) {
+                    let _ = TranslateMessage(&raw const msg);
+                    DispatchMessageW(&raw const msg);
+                }
             }
         }
         Ok(msg.wParam.0 as i32)

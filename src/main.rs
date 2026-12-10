@@ -6,25 +6,23 @@ pub mod core;
 pub mod shell;
 pub mod ui;
 
-use crate::core::com::ComGuard;
+use crate::core::com::OleGuard;
 use crate::core::hook::HookGuard;
 use crate::shell::appearance::WindowAppearance;
 use crate::shell::browser::{ShellBrowser, default_launch_folder};
-use crate::shell::dialog::{AddressBar, WM_APP_LAYOUT, WM_APP_REFRESH};
+use crate::shell::dialog::{AddressBar, WM_APP_DIALOG_CLOSED, WM_APP_LAYOUT, WM_APP_REFRESH};
 use crate::ui::placement::{restore_window_placement, save_window_placement};
 use crate::ui::window::{MainWindow, WindowHandler};
 use std::collections::VecDeque;
-use std::rc::Rc;
 use std::sync::{Arc, Mutex, PoisonError};
 use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::UpdateWindow;
 use windows::Win32::UI::Shell::{IShellItem, SICHINT_CANONICAL};
 use windows::Win32::UI::WindowsAndMessaging::{
-    DestroyWindow, GetClientRect, PostMessageW, ShowWindow, WM_APP,
+    DestroyWindow, GetClientRect, MSG, PostMessageW, ShowWindow, WM_APP,
 };
 use windows::core::{AgileReference, Result};
 
-const WM_APP_START_DIALOG: u32 = WM_APP + 2;
 const WM_APP_EVENT: u32 = WM_APP + 3;
 
 /// High-level UI events routed to `AppController`.
@@ -75,7 +73,7 @@ impl EventQueue {
 #[derive(Default)]
 pub struct AppController {
     shell_browser: Option<ShellBrowser>,
-    address_bar: Option<Rc<AddressBar>>,
+    address_bar: Option<AddressBar>,
     events: Option<EventQueue>,
     current_folder: Option<IShellItem>,
     appearance: WindowAppearance,
@@ -217,27 +215,19 @@ impl WindowHandler for AppController {
         shell_browser.browse_to_item(&initial_folder)?;
 
         let address_bar_events = events.clone();
-        let address_bar = Rc::new(AddressBar::new(
-            hwnd,
-            &initial_folder,
-            move |folder: &IShellItem| {
-                if let Ok(agile) = AgileReference::new(folder).inspect_err(|err| {
-                    log::warn!("Failed to create AgileReference for AddressBar folder: {err:?}");
-                }) {
-                    address_bar_events.push(AppEvent::AddressBarNavigated(agile));
-                }
-            },
-        )?);
+        let address_bar = AddressBar::new(hwnd, &initial_folder, move |folder: &IShellItem| {
+            if let Ok(agile) = AgileReference::new(folder).inspect_err(|err| {
+                log::warn!("Failed to create AgileReference for AddressBar folder: {err:?}");
+            }) {
+                address_bar_events.push(AppEvent::AddressBarNavigated(agile));
+            }
+        })?;
 
         self.appearance.update(hwnd, &initial_folder);
         self.events = Some(events);
         self.shell_browser = Some(shell_browser);
         self.address_bar = Some(address_bar);
         self.current_folder = Some(initial_folder);
-
-        unsafe {
-            let _ = PostMessageW(Some(hwnd), WM_APP_START_DIALOG, WPARAM(0), LPARAM(0));
-        }
 
         Ok(())
     }
@@ -247,50 +237,77 @@ impl WindowHandler for AppController {
     }
 
     fn on_close(&mut self, _hwnd: HWND) -> bool {
-        self.address_bar
-            .as_ref()
-            .is_some_and(|address_bar| address_bar.close())
+        self.address_bar.as_ref().is_some_and(AddressBar::close)
     }
 
-    /// Lifecycle of the embedded `IFileOpenDialog`:
+    /// Cross-thread lifecycle of the host window and the embedded `IFileOpenDialog` (`"address-bar-sta"`):
+    ///
+    /// # Why this looks complex
+    ///
+    /// `IFileOpenDialog::Show()` blocks whatever thread it runs on inside its own modal loop.
+    /// If we ran it on the main thread, `ShellBrowser`'s shortcuts (Ctrl+C, Delete, F2) would freeze!
+    /// So we banish the dialog to a background STA thread, strip its borders, and stuff it into our window.
     ///
     /// ```text
-    /// Startup: Why the host window stays hidden until WM_APP_LAYOUT
+    /// Startup: Two threads race in parallel, then meet at `WM_APP_LAYOUT` for a zero-flicker show
     /// │
-    /// ├── 1. on_create creates ShellBrowser & AddressBar (host window is still hidden)
-    /// │    └──> Posts WM_APP_START_DIALOG
+    /// ├── 1. [Main Thread] `main.rs: run()` calls `MainWindow::create(controller)`
+    /// │    └──> `CreateWindowExW` creates the host window (still HIDDEN, no `WS_VISIBLE` yet)
+    /// │         └──> Windows synchronously fires `WM_CREATE` -> calls `AppController::on_create()`
     /// │
-    /// ├── 2. WM_APP_START_DIALOG calls address_bar.show()
-    /// │    └──> Blocks here inside IFileOpenDialog's own message loop until the app closes
+    /// ├── 2. [Main Thread] `on_create()` spawns both controls
+    /// │    ├──> Creates bottom `ShellBrowser::new()` on this main thread
+    /// │    └──> Calls `AddressBar::new()` -> spawns `"address-bar-sta"` thread & waits at `init_rx.recv()`
+    /// │         └──> [STA Thread] `run_dialog_sta_thread()`:
+    /// │              ├── Sets up STA COM (`ComGuard`) & thread DWM hook (disables dialog popup animation)
+    /// │              ├── Creates `IFileOpenDialog` & hooks up `DialogEvents`
+    /// │              └── Sends `Ok(())` -> main thread wakes up & `on_create()` returns!
+    /// │                  (Note: at this exact moment, `AddressBar` is just an empty shell; `dlg_hwnd` is still 0!)
     /// │
-    /// ├── 3. First OnFolderChange fires inside show() (dialog exists, not on screen yet)
-    /// │    └──> Turns dialog into WS_CHILD, embeds it into the hidden host, posts WM_APP_LAYOUT
+    /// ├── 3. [Parallel Race: Both threads now run at the SAME time!]
+    /// │    ├── Track A [Main Thread]:
+    /// │    │    └──> `MainWindow::create()` returns -> immediately enters `MainWindow::run_message_loop()`
+    /// │    │         (Keyboard shortcuts via `IShellView::TranslateAccelerator` are now 100% free & working!)
+    /// │    │
+    /// │    └── Track B [STA Thread]:
+    /// │         └──> Calls `dialog.Show(None)` (locks itself inside the dialog's own modal loop)
+    /// │              └──> First `DialogEvents::OnFolderChange()` fires (dialog HWND is born, not on screen yet):
+    /// │                   ├── Strips popup borders/titlebar -> turns dialog into a `WS_CHILD` control
+    /// │                   ├── Reparents it into our hidden host (`SetParent(dlg_hwnd, host_hwnd)`)
+    /// │                   ├── If the main thread already requested a jump (e.g. "C:\Windows") before `dlg_hwnd`
+    /// │                   │   existed, re-posts `WM_APP_SET_FOLDER` so that early jump isn't lost!
+    /// │                   └── Posts `WM_APP_LAYOUT` to `host_hwnd` ("I'm grafted in, go ahead and show!")
     /// │
-    /// └── 4. WM_APP_LAYOUT lays out both the address bar and file view
-    ///      └──> Calls ShowWindow(SW_SHOW) to reveal the finished window with no startup jump
+    /// └── 4. [Meetup] Main thread picks up `WM_APP_LAYOUT` in `run_message_loop()` -> routed here:
+    ///      ├── Restores saved window position/size (kept `SW_HIDE`) & sizes both controls cleanly
+    ///      └── Calls `ShowWindow(hwnd, show_cmd)` -> reveals the finished window in one shot
     /// ```
     ///
     /// ```text
-    /// Shutdown: Why closing goes through WM_APP_START_DIALOG instead of destroying right away
+    /// Shutdown: Why trying to close the window doesn't destroy it right away
     /// │
-    /// ├── 1. User clicks the Window Close button -> on_close catches WM_CLOSE (doesn't destroy host yet)
-    /// │    └──> Calls address_bar.close(), which sends IDCANCEL to the dialog
+    /// ├── 1. [Main Thread] User tries to close the window (e.g. Alt+F4 -> `WM_CLOSE`) -> `on_close()` returns `true`
+    /// │    └──> Why wait? The child dialog is still alive inside `host_hwnd` on another thread!
+    /// │         Destroying `host_hwnd` now would crash the child dialog (dangling parent).
+    /// │         Instead, we call `address_bar.close()` -> posts a fake `IDCANCEL` click to `dlg_hwnd`.
     /// │
-    /// ├── 2. IFileOpenDialog unblocks!
-    /// │    └──> address_bar.show() finishes, execution moves to the very next lines
+    /// ├── 2. [STA Thread] Modal loop sees `IDCANCEL` and wakes up
+    /// │    ├── `dialog.Show(None)` finally unblocks and returns
+    /// │    ├── Unadvises events & EXPLICITLY runs `drop(dialog)` BEFORE telling the main thread to tear down
+    /// │    │   (guarantees the child COM object dies safely while `host_hwnd` is still alive!)
+    /// │    └── Posts `WM_APP_DIALOG_CLOSED` to `host_hwnd` ("I'm completely done!"), then exits thread
     /// │
-    /// ├── 3. The lines right below show() clean up in order:
-    /// │    └──> Drops address_bar -> destroys shell_browser -> calls DestroyWindow(hwnd)
+    /// ├── 3. [Main Thread] Receives `WM_APP_DIALOG_CLOSED` -> routed here:
+    /// │    ├── `self.address_bar.take()` -> `Drop` calls `handle.join()` (waits until STA thread is 100% dead)
+    /// │    ├── `shell_browser.destroy()` -> tears down `IExplorerBrowser` while `host_hwnd` is still alive
+    /// │    └── NOW it's safe! Calls `DestroyWindow(hwnd)` -> triggers `WM_DESTROY`
     /// │
-    /// └── 4. WM_DESTROY fires
-    ///      └──> on_destroy -> MainWindow posts PostQuitMessage(0) -> exit
+    /// └── 4. [Main Thread] `WM_DESTROY` fires
+    ///      └──> `on_destroy()` saves window position -> `MainWindow` posts `PostQuitMessage(0)` -> clean exit!
     /// ```
     fn on_app_message(&mut self, hwnd: HWND, msg: u32) {
         match msg {
-            WM_APP_START_DIALOG => {
-                if let Some(address_bar) = self.address_bar.clone() {
-                    address_bar.show();
-                }
+            WM_APP_DIALOG_CLOSED => {
                 self.address_bar.take();
 
                 if let Some(mut shell_browser) = self.shell_browser.take() {
@@ -340,9 +357,15 @@ impl WindowHandler for AppController {
         if self.shown {
             save_window_placement(hwnd);
         }
-        // Fallback cleanup: under normal exit, WM_APP_START_DIALOG already took the address bar.
+        // Fallback cleanup: under normal exit, WM_APP_DIALOG_CLOSED already took the address bar.
         // This is just a safety net in case the window gets forcefully killed from outside.
         self.address_bar.take();
+    }
+
+    fn translate_accelerator(&self, msg: &MSG) -> bool {
+        self.shell_browser
+            .as_ref()
+            .is_some_and(|shell_browser| shell_browser.translate_accelerator(msg))
     }
 }
 
@@ -350,8 +373,8 @@ fn run() -> Result<()> {
     // 1. Install process-wide classic appearance and menu hooks
     let _hooks = HookGuard::install()?;
 
-    // 2. Initialize COM with RAII guard
-    let _com = ComGuard::new()?;
+    // 2. Initialize OLE
+    let _ole = OleGuard::new()?;
 
     // 3. Create the main application window with safe state binding
     let controller = AppController::default();

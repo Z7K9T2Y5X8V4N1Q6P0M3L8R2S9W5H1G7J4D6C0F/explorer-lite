@@ -1,8 +1,9 @@
 //! Safe wrapper around Windows `IExplorerBrowser`.
 
 use crate::core::com::CoTaskMem;
-use windows::Win32::Foundation::{E_ABORT, HWND, RECT};
+use windows::Win32::Foundation::{E_ABORT, HWND, RECT, S_OK};
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
+use windows::Win32::UI::Input::KeyboardAndMouse::GetFocus;
 use windows::Win32::UI::Shell::Common::ITEMIDLIST;
 use windows::Win32::UI::Shell::{
     BHID_SFObject, EBO_ALWAYSNAVIGATE, EBO_NOBORDER, EBO_SHOWFRAMES, ExplorerBrowser,
@@ -11,6 +12,9 @@ use windows::Win32::UI::Shell::{
     IExplorerBrowserEvents, IExplorerBrowserEvents_Impl, IShellFolder, IShellItem, IShellView,
     KF_FLAG_DEFAULT, SBSP_ABSOLUTE, SHCreateItemFromIDList, SHCreateItemFromParsingName,
     SHGetKnownFolderItem, SIGDN_DESKTOPABSOLUTEPARSING,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    IsChild, MSG, WM_KEYDOWN, WM_KEYFIRST, WM_KEYLAST, WM_SYSKEYDOWN,
 };
 use windows::core::{GUID, PCWSTR, Ref, Result, implement, w};
 use winreg::RegKey;
@@ -102,6 +106,83 @@ impl ShellBrowser {
     pub fn refresh(&self) -> Result<()> {
         let view: IShellView = unsafe { self.browser.GetCurrentView()? };
         unsafe { view.Refresh() }
+    }
+
+    /// Forwards keyboard accelerator messages to the active `IShellView` when it has focus.
+    ///
+    /// # Why this guard & forwarding flow is needed
+    ///
+    /// In the main Win32 message loop (`MainWindow::run_message_loop`), raw key events must be
+    /// offered to `IShellView::TranslateAccelerator` *before* `TranslateMessage`/`DispatchMessageW`
+    /// so native file-view shortcuts (Ctrl+C/V, Delete, F2, etc.) work properly.
+    /// However, we must NOT steal keystrokes when the user is typing in the top address bar.
+    ///
+    /// # Flow
+    ///
+    /// ```text
+    /// ├── 1. Message type filter (!(WM_KEYFIRST..=WM_KEYLAST))
+    /// │    └──> Ignore non-keyboard messages (mouse/paint/timer) -> return false
+    /// │
+    /// ├── 2. Resolve active view & its HWND (GetCurrentView -> view.GetWindow)
+    /// │    └──> Bail out with false if the shell view isn't ready yet
+    /// │
+    /// ├── 3. Focus & bloodline check (GetFocus + IsChild)
+    /// │    ├──> focused.is_invalid()               -> dangling focus (e.g. mid Alt+Tab) -> return false
+    /// │    ├──> focused != view_hwnd && !is_child  -> focus is elsewhere (e.g. AddressBar) -> return false
+    /// │    └──> focused == view_hwnd || is_child   -> focus is in file view (or F2 rename box) -> continue
+    /// │
+    /// └── 4. Hand off to Windows Shell (view.TranslateAccelerator(msg))
+    ///      ├──> S_OK (0x00000000)                  -> Shell consumed shortcut -> return true (skip Dispatch)
+    ///      └──> S_FALSE (0x00000001) / error       -> not a view accelerator -> return false (normal Dispatch)
+    /// ```
+    #[must_use]
+    pub fn translate_accelerator(&self, msg: &MSG) -> bool {
+        if !(WM_KEYFIRST..=WM_KEYLAST).contains(&msg.message) {
+            return false;
+        }
+
+        let is_keydown = msg.message == WM_KEYDOWN || msg.message == WM_SYSKEYDOWN;
+
+        let view: IShellView = match unsafe { self.browser.GetCurrentView() } {
+            Ok(v) => v,
+            Err(err) => {
+                if is_keydown {
+                    log::debug!("[accel] GetCurrentView failed: {err:?}");
+                }
+                return false;
+            }
+        };
+        let view_hwnd = match unsafe { view.GetWindow() } {
+            Ok(h) => h,
+            Err(err) => {
+                if is_keydown {
+                    log::debug!("[accel] view.GetWindow failed: {err:?}");
+                }
+                return false;
+            }
+        };
+
+        let focused = unsafe { GetFocus() };
+        let is_child = !focused.is_invalid() && unsafe { IsChild(view_hwnd, focused) }.as_bool();
+        if focused.is_invalid() || (focused != view_hwnd && !is_child) {
+            if is_keydown {
+                log::debug!(
+                    "[accel] vk={:#x} focus mismatch: focused={focused:?}, view_hwnd={view_hwnd:?}, is_child={is_child}",
+                    msg.wParam.0
+                );
+            }
+            return false;
+        }
+
+        let hr = unsafe { view.TranslateAccelerator(msg) };
+        if is_keydown {
+            log::debug!(
+                "[accel] vk={:#x} view_hwnd={view_hwnd:?} focused={focused:?} TranslateAccelerator hr={:#010x}",
+                msg.wParam.0,
+                hr.0
+            );
+        }
+        hr == S_OK
     }
 
     /// Explicitly tears down `IExplorerBrowser` while its host window is still alive.

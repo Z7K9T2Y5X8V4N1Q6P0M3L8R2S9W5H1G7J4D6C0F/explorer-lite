@@ -1,10 +1,13 @@
 //! Embedded `IFileOpenDialog` used as the top address bar.
 
+use crate::core::com::ComGuard;
+use crate::core::hook::HookGuard;
 use crate::ui::dpi::{BASE_DPI, window_dpi};
-use std::cell::Cell;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicI32, AtomicUsize, Ordering};
+use std::sync::mpsc;
 use std::sync::{Arc, Mutex, PoisonError};
-use windows::Win32::Foundation::{E_NOTIMPL, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use std::thread::JoinHandle;
+use windows::Win32::Foundation::{E_FAIL, E_NOTIMPL, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{CreateRectRgn, DeleteObject, SetWindowRgn};
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
 use windows::Win32::System::Ole::IOleWindow;
@@ -20,11 +23,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
     BN_CLICKED, GW_CHILD, GW_HWNDNEXT, GWL_EXSTYLE, GWL_STYLE, GetClassNameW, GetClientRect,
     GetParent, GetWindow, GetWindowLongW, GetWindowRect, HWND_BOTTOM, IDCANCEL, IsWindowVisible,
     MoveWindow, PostMessageW, SW_HIDE, SWP_HIDEWINDOW, SWP_NOMOVE, SWP_NOREDRAW, SWP_NOSIZE,
-    SWP_NOZORDER, SWP_SHOWWINDOW, SendMessageW, SetParent, SetWindowLongW, ShowWindow, WINDOWPOS,
-    WM_APP, WM_COMMAND, WM_NCDESTROY, WM_NOTIFY, WM_SIZE, WM_WINDOWPOSCHANGED,
-    WM_WINDOWPOSCHANGING, WS_CAPTION, WS_CHILD, WS_CLIPSIBLINGS, WS_EX_CLIENTEDGE,
-    WS_EX_DLGMODALFRAME, WS_EX_WINDOWEDGE, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU,
-    WS_THICKFRAME, WS_VISIBLE,
+    SWP_NOZORDER, SWP_SHOWWINDOW, SetParent, SetWindowLongW, ShowWindow, WINDOWPOS, WM_APP,
+    WM_COMMAND, WM_NCDESTROY, WM_NOTIFY, WM_SIZE, WM_WINDOWPOSCHANGED, WM_WINDOWPOSCHANGING,
+    WS_CAPTION, WS_CHILD, WS_CLIPSIBLINGS, WS_EX_CLIENTEDGE, WS_EX_DLGMODALFRAME, WS_EX_WINDOWEDGE,
+    WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU, WS_THICKFRAME, WS_VISIBLE,
 };
 use windows::core::{AgileReference, Interface, Ref, Result, implement};
 
@@ -39,82 +41,99 @@ const CMD_ADDRESS_BAR_REFRESH: u16 = 0x0066;
 pub const WM_APP_LAYOUT: u32 = WM_APP + 1;
 /// Custom message sent to the host window when the user clicks the address bar refresh button.
 pub const WM_APP_REFRESH: u32 = WM_APP + 4;
+/// Custom message sent to the host window after the `IFileOpenDialog` STA thread exits `Show()`.
+pub const WM_APP_DIALOG_CLOSED: u32 = WM_APP + 5;
 
-/// Wraps an embedded `IFileOpenDialog` clipped down to its top `ReBarWindow32`.
+const WM_APP_SET_FOLDER: u32 = WM_APP + 10;
+const WM_APP_RESIZE: u32 = WM_APP + 11;
+
+/// Wraps an embedded `IFileOpenDialog` running on a dedicated STA thread, clipped down to its top `ReBarWindow32`.
 pub struct AddressBar {
-    dialog: IFileOpenDialog,
     dlg_hwnd: Arc<AtomicUsize>,
-    rebar_hwnd: Cell<HWND>,
-    last_width: Cell<i32>,
+    rebar_hwnd: AtomicUsize,
+    last_width: AtomicI32,
     ignore_next_folder: Arc<Mutex<Option<AgileReference<IShellItem>>>>,
-    cookie: u32,
+    pending_folder: Arc<Mutex<Option<AgileReference<IShellItem>>>>,
+    thread: Option<JoinHandle<()>>,
 }
 
 impl Drop for AddressBar {
     fn drop(&mut self) {
-        if let Err(err) = unsafe { self.dialog.Unadvise(self.cookie) } {
-            log::warn!("IFileDialog::Unadvise failed: {err:?}");
+        if let Some(handle) = self.thread.take() {
+            // Request the embedded dialog to close and block until the STA thread
+            // finishes cleaning up COM and exits cleanly, preventing orphan-thread crashes.
+            let _ = self.close();
+            let _ = handle.join();
         }
     }
 }
 
 impl AddressBar {
-    /// Creates an `IFileOpenDialog` configured to embed into `host_hwnd`.
+    /// Spawns a dedicated STA thread that creates, embeds, and runs `IFileOpenDialog::Show(None)`.
     pub fn new(
         host_hwnd: HWND,
         initial_folder: &IShellItem,
         on_folder_change: impl Fn(&IShellItem) + Send + Sync + 'static,
     ) -> Result<Self> {
-        let dialog: IFileOpenDialog =
-            unsafe { CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER)? };
-
-        unsafe {
-            dialog.SetOptions(FOS_PATHMUSTEXIST | FOS_PICKFOLDERS)?;
-            dialog.SetFolder(initial_folder)?;
-        }
-
+        let host_hwnd_raw = host_hwnd.0 as usize;
+        let initial_agile = AgileReference::new(initial_folder)?;
         let dlg_hwnd = Arc::new(AtomicUsize::new(0));
         let ignore_next_folder = Arc::new(Mutex::new(None));
-        let events: IFileDialogEvents = DialogEvents {
-            host_hwnd: host_hwnd.0 as usize,
-            dlg_hwnd: Arc::clone(&dlg_hwnd),
-            ignore_next_folder: Arc::clone(&ignore_next_folder),
-            on_folder_change: Box::new(on_folder_change),
-        }
-        .into();
+        let pending_folder = Arc::new(Mutex::new(None));
 
-        let cookie = unsafe { dialog.Advise(&events)? };
+        let (init_tx, init_rx) = mpsc::sync_channel::<Result<()>>(1);
+
+        let thread_dlg_hwnd = dlg_hwnd.clone();
+        let thread_ignore = ignore_next_folder.clone();
+        let thread_pending = pending_folder.clone();
+
+        let handle = std::thread::Builder::new()
+            .name("address-bar-sta".into())
+            .spawn(move || {
+                run_dialog_sta_thread(
+                    host_hwnd_raw,
+                    &initial_agile,
+                    thread_dlg_hwnd,
+                    thread_ignore,
+                    thread_pending,
+                    Box::new(on_folder_change),
+                    &init_tx,
+                );
+            })
+            .map_err(|_| windows::core::Error::from(E_FAIL))?;
+
+        init_rx
+            .recv()
+            .map_err(|_| windows::core::Error::from(E_FAIL))??;
+
         Ok(Self {
-            dialog,
             dlg_hwnd,
-            rebar_hwnd: Cell::new(HWND::default()),
-            last_width: Cell::new(-1),
+            rebar_hwnd: AtomicUsize::new(0),
+            last_width: AtomicI32::new(-1),
             ignore_next_folder,
-            cookie,
+            pending_folder,
+            thread: Some(handle),
         })
-    }
-
-    /// Runs the embedded dialog loop (`Show(None)` so the host window stays enabled).
-    pub fn show(&self) {
-        unsafe {
-            let _ = self.dialog.Show(None);
-        }
     }
 
     /// Updates the address bar folder to `target`, ignoring the single async echo it triggers.
     pub fn set_folder(&self, target: &IShellItem) -> Result<()> {
+        let agile = AgileReference::new(target)?;
         *self
             .ignore_next_folder
             .lock()
-            .unwrap_or_else(PoisonError::into_inner) = Some(AgileReference::new(target)?);
-        let res = unsafe { self.dialog.SetFolder(target) };
-        if res.is_err() {
-            *self
-                .ignore_next_folder
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner) = None;
+            .unwrap_or_else(PoisonError::into_inner) = Some(agile.clone());
+        *self
+            .pending_folder
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(agile);
+
+        let dlg_hwnd = self.hwnd();
+        if !dlg_hwnd.0.is_null() {
+            let _ =
+                unsafe { PostMessageW(Some(dlg_hwnd), WM_APP_SET_FOLDER, WPARAM(0), LPARAM(0)) };
         }
-        res
+        Ok(())
     }
 
     /// Returns the embedded dialog `HWND` if attached.
@@ -123,51 +142,115 @@ impl AddressBar {
         HWND(self.dlg_hwnd.load(Ordering::Acquire) as *mut _)
     }
 
-    /// Resizes the embedded dialog to match the host width.
+    /// Posts an asynchronous resize request to the embedded dialog thread when width changes.
     pub fn resize(&self, width: i32) {
         let hwnd = self.hwnd();
         // The top address bar's height doesn't change with the host window's height;
         // only check width to avoid redundant relayouts when stretching vertically.
-        if !hwnd.0.is_null() && self.last_width.replace(width) != width {
-            unsafe {
-                // Passing 0 for width and height is just to trigger WM_WINDOWPOSCHANGING once;
-                // the actual size will be forcefully overwritten in the subclass proc.
-                let _ = MoveWindow(hwnd, 0, 0, 0, 0, false);
-            }
+        if !hwnd.0.is_null() && self.last_width.swap(width, Ordering::Relaxed) != width {
+            let _ = unsafe { PostMessageW(Some(hwnd), WM_APP_RESIZE, WPARAM(0), LPARAM(0)) };
         }
     }
 
     /// Returns the current physical height of the `ReBarWindow32` address bar.
     #[must_use]
     pub fn height(&self) -> i32 {
-        let mut rebar = self.rebar_hwnd.get();
+        let mut rebar = HWND(self.rebar_hwnd.load(Ordering::Acquire) as *mut _);
         if rebar.0.is_null() {
             let dlg_hwnd = self.hwnd();
             if !dlg_hwnd.0.is_null()
                 && let Some(found) = find_child_by_class(dlg_hwnd, "ReBarWindow32")
             {
-                self.rebar_hwnd.set(found);
+                self.rebar_hwnd.store(found.0 as usize, Ordering::Release);
                 rebar = found;
             }
         }
         measure_rebar_height(rebar)
     }
 
-    /// Sends `IDCANCEL` to close the embedded dialog cleanly.
+    /// Posts `IDCANCEL` to close the embedded dialog cleanly without blocking the host thread.
     pub fn close(&self) -> bool {
         let dlg_hwnd = self.hwnd();
         if !dlg_hwnd.0.is_null() {
-            unsafe {
-                let _ = SendMessageW(
-                    dlg_hwnd,
+            let _ = unsafe {
+                PostMessageW(
+                    Some(dlg_hwnd),
                     WM_COMMAND,
-                    Some(WPARAM(IDCANCEL.0 as usize)),
-                    Some(LPARAM(0)),
-                );
-            }
+                    WPARAM(IDCANCEL.0 as usize),
+                    LPARAM(0),
+                )
+            };
             return true;
         }
         false
+    }
+}
+
+fn run_dialog_sta_thread(
+    host_hwnd_raw: usize,
+    initial_agile: &AgileReference<IShellItem>,
+    dlg_hwnd: Arc<AtomicUsize>,
+    ignore_next_folder: Arc<Mutex<Option<AgileReference<IShellItem>>>>,
+    pending_folder: Arc<Mutex<Option<AgileReference<IShellItem>>>>,
+    on_folder_change: Box<dyn Fn(&IShellItem) + Send + Sync>,
+    init_tx: &mpsc::SyncSender<Result<()>>,
+) {
+    let _com = match ComGuard::new() {
+        Ok(guard) => guard,
+        Err(err) => {
+            let _ = init_tx.send(Err(err));
+            return;
+        }
+    };
+    let _dwm_hook = HookGuard::install_thread_dwm_hook().ok();
+
+    let setup = (|| -> Result<(IFileOpenDialog, u32)> {
+        let initial_folder = initial_agile.resolve()?;
+        let dialog: IFileOpenDialog =
+            unsafe { CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER)? };
+
+        unsafe {
+            dialog.SetOptions(FOS_PATHMUSTEXIST | FOS_PICKFOLDERS)?;
+            dialog.SetFolder(&initial_folder)?;
+        }
+
+        let events: IFileDialogEvents = DialogEvents {
+            host_hwnd: host_hwnd_raw,
+            dlg_hwnd,
+            ignore_next_folder,
+            pending_folder,
+            on_folder_change,
+        }
+        .into();
+        let cookie = unsafe { dialog.Advise(&events)? };
+
+        Ok((dialog, cookie))
+    })();
+
+    let (dialog, cookie) = match setup {
+        Ok(pair) => {
+            let _ = init_tx.send(Ok(()));
+            pair
+        }
+        Err(err) => {
+            let _ = init_tx.send(Err(err));
+            return;
+        }
+    };
+
+    let _ = unsafe { dialog.Show(None) };
+
+    if let Err(err) = unsafe { dialog.Unadvise(cookie) } {
+        log::warn!("IFileDialog::Unadvise failed: {err:?}");
+    }
+    // Explicitly drop `dialog` BEFORE posting `WM_APP_DIALOG_CLOSED`, ensuring the child COM
+    // dialog is fully released while the host parent window is still alive (prevents crashes/deadlocks).
+    drop(dialog);
+
+    let host_hwnd = HWND(host_hwnd_raw as *mut _);
+    if !host_hwnd.0.is_null() {
+        let _ =
+            unsafe { PostMessageW(Some(host_hwnd), WM_APP_DIALOG_CLOSED, WPARAM(0), LPARAM(0)) };
     }
 }
 
@@ -237,6 +320,9 @@ fn find_child_by_class(parent: HWND, target: &str) -> Option<HWND> {
 
 struct SubclassState {
     host_hwnd: HWND,
+    dialog: IFileDialog,
+    ignore_next_folder: Arc<Mutex<Option<AgileReference<IShellItem>>>>,
+    pending_folder: Arc<Mutex<Option<AgileReference<IShellItem>>>>,
     rebar_hwnd: HWND,
     top_hwnd: HWND,
     address_band_subclassed: bool,
@@ -376,6 +462,7 @@ struct DialogEvents {
     host_hwnd: usize,
     dlg_hwnd: Arc<AtomicUsize>,
     ignore_next_folder: Arc<Mutex<Option<AgileReference<IShellItem>>>>,
+    pending_folder: Arc<Mutex<Option<AgileReference<IShellItem>>>>,
     on_folder_change: Box<dyn Fn(&IShellItem) + Send + Sync>,
 }
 
@@ -426,6 +513,9 @@ impl IFileDialogEvents_Impl for DialogEvents_Impl {
             // hand the raw pointer over to Windows, and clean it up ourselves in WM_NCDESTROY.
             let state = Box::into_raw(Box::new(SubclassState {
                 host_hwnd,
+                dialog: dialog.clone(),
+                ignore_next_folder: self.ignore_next_folder.clone(),
+                pending_folder: self.pending_folder.clone(),
                 rebar_hwnd: HWND::default(),
                 top_hwnd: HWND::default(),
                 address_band_subclassed: false,
@@ -446,10 +536,31 @@ impl IFileDialogEvents_Impl for DialogEvents_Impl {
             if let Err(err) = unsafe { SetParent(dlg_hwnd, Some(host_hwnd)) } {
                 log::error!("IFileDialog::SetParent failed: {err:?}");
             }
+            // Flush any `set_folder()` call that happened before `dlg_hwnd` existed
+            // (e.g., `ShellBrowser` navigated right after `AddressBar::new()` returned while
+            // the STA thread was still starting up, so `PostMessageW` was skipped).
+            if self
+                .pending_folder
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .is_some()
+            {
+                let _ = unsafe {
+                    PostMessageW(Some(dlg_hwnd), WM_APP_SET_FOLDER, WPARAM(0), LPARAM(0))
+                };
+            }
             let _ = unsafe { PostMessageW(Some(host_hwnd), WM_APP_LAYOUT, WPARAM(0), LPARAM(0)) };
         }
 
         if !first_attach && let Ok(folder) = unsafe { dialog.GetFolder() } {
+            // Swallow the echo `OnFolderChange` from our own `set_folder()` call
+            // (see `AppController::drain_events` in `src/main.rs` for the full echo-suppression flow).
+            //
+            // Why we MUST compare the exact folder instead of using a simple `bool` flag:
+            // Because `SetFolder` runs asynchronously on this STA thread, a fast user might click
+            // a different path (e.g. "C:\Windows") in the address bar before our pending `SetFolder("D:\Music")`
+            // echo arrives. Comparing paths guarantees that a different folder is recognized as a
+            // brand-new user navigation and NOT accidentally swallowed as an echo.
             let ignored = self
                 .ignore_next_folder
                 .lock()
@@ -604,6 +715,64 @@ unsafe extern "system" fn dlg_subclass_proc(
                         PostMessageW(Some(state.host_hwnd), WM_APP_LAYOUT, WPARAM(0), LPARAM(0));
                 }
             }
+        }
+        WM_APP_RESIZE => {
+            // Passing 0 for width and height triggers WM_WINDOWPOSCHANGING on the dialog's own STA thread;
+            // the actual size is overwritten in WM_WINDOWPOSCHANGING above.
+            let _ = unsafe { MoveWindow(hwnd, 0, 0, 0, 0, false) };
+            return LRESULT(0);
+        }
+        WM_APP_SET_FOLDER => {
+            // NOTE: `dlg_hwnd` was created on the `"address-bar-sta"` thread, so Windows always
+            // invokes this `dlg_subclass_proc` on that exact same STA thread!
+            //
+            // # Why `pending_folder` & `ignore_next_folder` exist
+            //
+            // `PostMessageW` can only carry raw integers (`WPARAM`/`LPARAM`), NOT COM pointers.
+            // So the main thread drops the folder into `pending_folder` and rings `WM_APP_SET_FOLDER`
+            // as a doorbell for this STA thread to pick it up.
+            //
+            // ```text
+            // Route A: Success (e.g., user double-clicked "D:\Music" in ShellBrowser)
+            // │
+            // ├── 1. [Main Thread] AddressBar::set_folder()
+            // │    ├──> Sets `ignore_next_folder = D:\Music` (anti-loop silencer)
+            // │    ├──> Sets `pending_folder = D:\Music`     (cross-thread dropbox)
+            // │    └──> Posts WM_APP_SET_FOLDER to `dlg_hwnd`
+            // │
+            // ├── 2. [STA Thread] dlg_subclass_proc (RIGHT HERE!)
+            // │    ├──> Picks up & clears `pending_folder` via `.take()`
+            // │    └──> Safely calls `state.dialog.SetFolder(&folder)` on this STA thread
+            // │
+            // └── 3. [STA Thread] DialogEvents::OnFolderChange() fires automatically (echo!)
+            //      └──> Checks `ignore_next_folder` -> matches D:\Music -> `.take()` clears & swallows it!
+            //           (Never sent back to Main Thread, preventing an infinite ping-pong loop)
+            //
+            // Route B: Failure (e.g., folder was deleted / inaccessible)
+            // │
+            // ├── 2. [STA Thread] `state.dialog.SetFolder(&folder)` returns Err (RIGHT HERE!)
+            // │
+            // └── 3. Emergency Cleanup:
+            //      └──> `OnFolderChange` will NEVER fire for a failed jump!
+            //           We MUST clear `ignore_next_folder = None` right here, otherwise the token
+            //           lingers forever and falsely swallows the user's future navigation to D:\Music.
+            // ```
+            if let Some(state) = unsafe { (dw_ref_data as *mut SubclassState).as_mut() }
+                && let Some(agile) = state
+                    .pending_folder
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .take()
+                && let Ok(folder) = agile.resolve()
+                && let Err(err) = unsafe { state.dialog.SetFolder(&folder) }
+            {
+                *state
+                    .ignore_next_folder
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner) = None;
+                log::warn!("IFileDialog::SetFolder failed: {err:?}");
+            }
+            return LRESULT(0);
         }
         WM_NCDESTROY => unsafe {
             let _ = RemoveWindowSubclass(hwnd, Some(dlg_subclass_proc), uid_subclass);
