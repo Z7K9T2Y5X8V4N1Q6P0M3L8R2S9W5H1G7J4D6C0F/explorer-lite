@@ -205,12 +205,20 @@ impl ShellBrowser {
             return false;
         }
 
-        let Ok(view): Result<IShellView> = (unsafe { self.browser.GetCurrentView() }) else {
-            return false;
+        let view: IShellView = match unsafe { self.browser.GetCurrentView() } {
+            Ok(v) => v,
+            Err(err) => {
+                log::warn!("IExplorerBrowser::GetCurrentView failed: {err:?}");
+                return false;
+            }
         };
 
-        let Ok(view_hwnd) = (unsafe { view.GetWindow() }) else {
-            return false;
+        let view_hwnd = match unsafe { view.GetWindow() } {
+            Ok(h) => h,
+            Err(err) => {
+                log::warn!("IShellView::GetWindow failed: {err:?}");
+                return false;
+            }
         };
 
         let focused_hwnd = unsafe { GetFocus() };
