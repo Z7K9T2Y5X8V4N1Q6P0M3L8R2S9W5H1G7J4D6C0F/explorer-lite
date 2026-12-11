@@ -26,9 +26,9 @@ use windows::Win32::UI::Shell::{
     SICHINT_CANONICAL, SetWindowSubclass,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    BN_CLICKED, DispatchMessageW, GW_CHILD, GW_HWNDNEXT, GWL_EXSTYLE, GWL_STYLE, GetClassNameW,
-    GetClientRect, GetParent, GetWindow, GetWindowLongW, GetWindowRect, HWND_BOTTOM, IDCANCEL,
-    IsWindowVisible, MSG, MoveWindow, MsgWaitForMultipleObjects, PM_REMOVE, PeekMessageW,
+    BN_CLICKED, DispatchMessageW, EndMenu, GW_CHILD, GW_HWNDNEXT, GWL_EXSTYLE, GWL_STYLE,
+    GetClassNameW, GetClientRect, GetParent, GetWindow, GetWindowLongW, GetWindowRect, HWND_BOTTOM,
+    IDCANCEL, IsWindowVisible, MSG, MoveWindow, MsgWaitForMultipleObjects, PM_REMOVE, PeekMessageW,
     PostMessageW, PostQuitMessage, QS_ALLINPUT, SW_HIDE, SWP_HIDEWINDOW, SWP_NOMOVE, SWP_NOREDRAW,
     SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SendMessageW, SetParent, SetWindowLongW, ShowWindow,
     TranslateMessage, WINDOWPOS, WM_APP, WM_COMMAND, WM_NCDESTROY, WM_NOTIFY, WM_QUIT, WM_SIZE,
@@ -55,6 +55,7 @@ pub const WM_APP_DIALOG_CLOSED: u32 = WM_APP + 5;
 const WM_APP_SET_FOLDER: u32 = WM_APP + 10;
 const WM_APP_RESIZE: u32 = WM_APP + 11;
 const WM_APP_GO_BACK: u32 = WM_APP + 12;
+const WM_APP_CLOSE: u32 = WM_APP + 13;
 
 /// Wraps an embedded `IFileOpenDialog` running on a dedicated STA thread, clipped down to its top `ReBarWindow32`.
 pub struct AddressBar {
@@ -186,18 +187,11 @@ impl AddressBar {
         }
     }
 
-    /// Posts `IDCANCEL` to close the embedded dialog cleanly without blocking the host thread.
+    /// Requests the embedded dialog to dismiss any active popup menu and close cleanly.
     pub fn close(&self) -> bool {
         let dlg_hwnd = self.hwnd();
         if !dlg_hwnd.0.is_null() {
-            let _ = unsafe {
-                PostMessageW(
-                    Some(dlg_hwnd),
-                    WM_COMMAND,
-                    WPARAM(IDCANCEL.0 as usize),
-                    LPARAM(0),
-                )
-            };
+            let _ = unsafe { PostMessageW(Some(dlg_hwnd), WM_APP_CLOSE, WPARAM(0), LPARAM(0)) };
             return true;
         }
         false
@@ -809,6 +803,57 @@ unsafe extern "system" fn frozen_child_proc(
     unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) }
 }
 
+/// Emulates clicking the native address bar "Back" button via `TravelBand -> ToolbarWindow32`.
+fn go_back_in_toolbar(state: &SubclassState) {
+    // ```text
+    // ├── 1. Locate Target Controls
+    // │    └──> TravelBand -> ToolbarWindow32 (holds the Back/Forward buttons)
+    // │
+    // ├── 2. Clone Button Metadata via Synchronous Out-Parameter
+    // │    └──> SendMessageW(TB_GETBUTTON, index=0, &raw mut btn)
+    // │         Index 0 is the leftmost "Back" button. The toolbar copies its internal
+    // │         state (`fsState`) and undocumented command ID (`idCommand`) into our buffer.
+    // │
+    // ├── 3. Safety Guard (Prevent firing when grayed out)
+    // │    └──> Check `(btn.fsState & TBSTATE_ENABLED) != 0`
+    // │         Only proceed if the Back button is actively clickable (history exists).
+    // │
+    // └── 4. Forge and Dispatch Native Command
+    //      └──> Win32 controls report user interactions to their parent via `WM_COMMAND`.
+    //           We query `GetParent(toolbar)` and post a matching `WM_COMMAND`:
+    //           - WPARAM: stolen `btn.idCommand`
+    //           - LPARAM: `toolbar` HWND
+    //           The parent receives this and executes the native navigation history rewind!
+    // ```
+    if !state.rebar_hwnd.0.is_null()
+        && let Some(travel_band) = find_child_by_class(state.rebar_hwnd, "TravelBand")
+        && let Some(toolbar) = find_child_by_class(travel_band, "ToolbarWindow32")
+    {
+        let mut tbbtn = TBBUTTON::default();
+        let ok = unsafe {
+            SendMessageW(
+                toolbar,
+                TB_GETBUTTON,
+                Some(WPARAM(0)),
+                Some(LPARAM((&raw mut tbbtn) as isize)),
+            )
+        };
+        if ok.0 != 0
+            && (tbbtn.fsState & TBSTATE_ENABLED as u8) != 0
+            && let Ok(parent) = unsafe { GetParent(toolbar) }
+        {
+            let _ = unsafe {
+                PostMessageW(
+                    Some(parent),
+                    WM_COMMAND,
+                    WPARAM(tbbtn.idCommand as usize),
+                    LPARAM(toolbar.0 as isize),
+                )
+            };
+        }
+    }
+}
+
 unsafe extern "system" fn dlg_subclass_proc(
     hwnd: HWND,
     msg: u32,
@@ -917,56 +962,24 @@ unsafe extern "system" fn dlg_subclass_proc(
             return LRESULT(0);
         }
         WM_APP_GO_BACK => {
-            // Emulate clicking the native address bar "Back" button.
-            //
-            // ```text
-            // ├── 1. Locate Target Controls
-            // │    └──> TravelBand -> ToolbarWindow32 (holds the Back/Forward buttons)
-            // │
-            // ├── 2. Clone Button Metadata via Synchronous Out-Parameter
-            // │    └──> SendMessageW(TB_GETBUTTON, index=0, &raw mut btn)
-            // │         Index 0 is the leftmost "Back" button. The toolbar copies its internal
-            // │         state (`fsState`) and undocumented command ID (`idCommand`) into our buffer.
-            // │
-            // ├── 3. Safety Guard (Prevent firing when grayed out)
-            // │    └──> Check `(btn.fsState & TBSTATE_ENABLED) != 0`
-            // │         Only proceed if the Back button is actively clickable (history exists).
-            // │
-            // └── 4. Forge and Dispatch Native Command
-            //      └──> Win32 controls report user interactions to their parent via `WM_COMMAND`.
-            //           We query `GetParent(toolbar)` and post a matching `WM_COMMAND`:
-            //           - WPARAM: stolen `btn.idCommand`
-            //           - LPARAM: `toolbar` HWND
-            //           The parent receives this and executes the native navigation history rewind!
-            // ```
-            if let Some(state) = unsafe { (dw_ref_data as *mut SubclassState).as_mut() }
-                && !state.rebar_hwnd.0.is_null()
-                && let Some(travel_band) = find_child_by_class(state.rebar_hwnd, "TravelBand")
-                && let Some(toolbar) = find_child_by_class(travel_band, "ToolbarWindow32")
-            {
-                let mut tbbtn = TBBUTTON::default();
-                let ok = unsafe {
-                    SendMessageW(
-                        toolbar,
-                        TB_GETBUTTON,
-                        Some(WPARAM(0)),
-                        Some(LPARAM((&raw mut tbbtn) as isize)),
-                    )
-                };
-                if ok.0 != 0
-                    && (tbbtn.fsState & TBSTATE_ENABLED as u8) != 0
-                    && let Ok(parent) = unsafe { GetParent(toolbar) }
-                {
-                    let _ = unsafe {
-                        PostMessageW(
-                            Some(parent),
-                            WM_COMMAND,
-                            WPARAM(tbbtn.idCommand as usize),
-                            LPARAM(toolbar.0 as isize),
-                        )
-                    };
-                }
+            if let Some(state) = unsafe { (dw_ref_data as *mut SubclassState).as_mut() } {
+                go_back_in_toolbar(state);
             }
+            return LRESULT(0);
+        }
+        WM_APP_CLOSE => {
+            // Dismiss any active popup menu (e.g., navigation history dropdown) on this STA thread
+            // so `IFileOpenDialog::Show()` isn't stuck inside a nested `TrackPopupMenu` loop after
+            // `IDCANCEL` tears down the dialog window.
+            let _ = unsafe { EndMenu() };
+            let _ = unsafe {
+                PostMessageW(
+                    Some(hwnd),
+                    WM_COMMAND,
+                    WPARAM(IDCANCEL.0 as usize),
+                    LPARAM(0),
+                )
+            };
             return LRESULT(0);
         }
         WM_NCDESTROY => unsafe {
