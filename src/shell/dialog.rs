@@ -3,14 +3,18 @@
 use crate::core::com::ComGuard;
 use crate::core::hook::HookGuard;
 use crate::ui::dpi::{BASE_DPI, window_dpi};
+use std::os::windows::io::AsRawHandle;
 use std::sync::atomic::{AtomicI32, AtomicUsize, Ordering};
-use std::sync::mpsc;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::JoinHandle;
-use windows::Win32::Foundation::{E_FAIL, E_NOTIMPL, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Foundation::{
+    CloseHandle, E_FAIL, E_NOTIMPL, HANDLE, HWND, LPARAM, LRESULT, RECT, WAIT_EVENT, WAIT_FAILED,
+    WAIT_OBJECT_0, WPARAM,
+};
 use windows::Win32::Graphics::Gdi::{CreateRectRgn, DeleteObject, SetWindowRgn};
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
 use windows::Win32::System::Ole::IOleWindow;
+use windows::Win32::System::Threading::{CreateEventW, INFINITE, SetEvent};
 use windows::Win32::UI::Controls::{
     NMHDR, RBN_HEIGHTCHANGE, TB_GETBUTTON, TBBUTTON, TBSTATE_ENABLED,
 };
@@ -22,14 +26,15 @@ use windows::Win32::UI::Shell::{
     SICHINT_CANONICAL, SetWindowSubclass,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    BN_CLICKED, GW_CHILD, GW_HWNDNEXT, GWL_EXSTYLE, GWL_STYLE, GetClassNameW, GetClientRect,
-    GetParent, GetWindow, GetWindowLongW, GetWindowRect, HWND_BOTTOM, IDCANCEL, IsWindowVisible,
-    MoveWindow, PostMessageW, SW_HIDE, SWP_HIDEWINDOW, SWP_NOMOVE, SWP_NOREDRAW, SWP_NOSIZE,
-    SWP_NOZORDER, SWP_SHOWWINDOW, SendMessageW, SetParent, SetWindowLongW, ShowWindow, WINDOWPOS,
-    WM_APP, WM_COMMAND, WM_NCDESTROY, WM_NOTIFY, WM_SIZE, WM_WINDOWPOSCHANGED,
-    WM_WINDOWPOSCHANGING, WS_CAPTION, WS_CHILD, WS_CLIPSIBLINGS, WS_EX_CLIENTEDGE,
-    WS_EX_DLGMODALFRAME, WS_EX_WINDOWEDGE, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU,
-    WS_THICKFRAME, WS_VISIBLE,
+    BN_CLICKED, DispatchMessageW, GW_CHILD, GW_HWNDNEXT, GWL_EXSTYLE, GWL_STYLE, GetClassNameW,
+    GetClientRect, GetParent, GetWindow, GetWindowLongW, GetWindowRect, HWND_BOTTOM, IDCANCEL,
+    IsWindowVisible, MSG, MoveWindow, MsgWaitForMultipleObjects, PM_REMOVE, PeekMessageW,
+    PostMessageW, PostQuitMessage, QS_ALLINPUT, SW_HIDE, SWP_HIDEWINDOW, SWP_NOMOVE, SWP_NOREDRAW,
+    SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SendMessageW, SetParent, SetWindowLongW, ShowWindow,
+    TranslateMessage, WINDOWPOS, WM_APP, WM_COMMAND, WM_NCDESTROY, WM_NOTIFY, WM_QUIT, WM_SIZE,
+    WM_WINDOWPOSCHANGED, WM_WINDOWPOSCHANGING, WS_CAPTION, WS_CHILD, WS_CLIPSIBLINGS,
+    WS_EX_CLIENTEDGE, WS_EX_DLGMODALFRAME, WS_EX_WINDOWEDGE, WS_MAXIMIZEBOX, WS_MINIMIZEBOX,
+    WS_POPUP, WS_SYSMENU, WS_THICKFRAME, WS_VISIBLE,
 };
 use windows::core::{AgileReference, Interface, Ref, Result, implement};
 
@@ -84,12 +89,12 @@ impl AddressBar {
         let dlg_hwnd = Arc::new(AtomicUsize::new(0));
         let ignore_next_folder = Arc::new(Mutex::new(None));
         let pending_folder = Arc::new(Mutex::new(None));
-
-        let (init_tx, init_rx) = mpsc::sync_channel::<Result<()>>(1);
+        let init_signal = Arc::new(InitSignal::new()?);
 
         let thread_dlg_hwnd = dlg_hwnd.clone();
         let thread_ignore = ignore_next_folder.clone();
         let thread_pending = pending_folder.clone();
+        let thread_signal = init_signal.clone();
 
         let handle = std::thread::Builder::new()
             .name("address-bar-sta".into())
@@ -101,14 +106,15 @@ impl AddressBar {
                     thread_ignore,
                     thread_pending,
                     Box::new(on_folder_change),
-                    &init_tx,
+                    &thread_signal,
                 );
             })
             .map_err(|_| windows::core::Error::from(E_FAIL))?;
 
-        init_rx
-            .recv()
-            .map_err(|_| windows::core::Error::from(E_FAIL))??;
+        // Block the main thread here until the STA thread finishes creating the dialog (or dies),
+        // while pumping UI messages so cross-thread `SendMessage` calls won't deadlock `WM_CREATE`.
+        let thread_handle = HANDLE(handle.as_raw_handle());
+        wait_for_init(&init_signal, thread_handle)?;
 
         Ok(Self {
             dlg_hwnd,
@@ -198,6 +204,130 @@ impl AddressBar {
     }
 }
 
+struct OwnedEvent(HANDLE);
+
+impl Drop for OwnedEvent {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            let _ = unsafe { CloseHandle(self.0) };
+        }
+    }
+}
+
+// SAFETY:
+// `OwnedEvent` internally wraps a raw Win32 `HANDLE` (which is a raw pointer `*mut c_void`).
+// By default, Rust marks any struct with raw pointers as `!Send` and `!Sync`.
+//
+// However, in Windows kernel architecture:
+// 1. Event handles are thread-safe kernel synchronization primitives.
+// 2. Any thread can safely signal the event (`SetEvent`) or wait on it (`WaitForMultipleObjects`).
+// 3. Any thread can safely close the handle via `CloseHandle` upon drop.
+// Therefore, manually asserting `Send` (safe to move to `"address-bar-sta"`) and `Sync`
+// (safe to share across threads via `&InitSignal`) is 100% sound and safe.
+unsafe impl Send for OwnedEvent {}
+unsafe impl Sync for OwnedEvent {}
+
+struct InitSignal {
+    event: OwnedEvent,
+    result: Mutex<Option<Result<()>>>,
+}
+
+impl InitSignal {
+    fn new() -> Result<Self> {
+        let handle = unsafe { CreateEventW(None, true, false, None)? };
+        Ok(Self {
+            event: OwnedEvent(handle),
+            result: Mutex::new(None),
+        })
+    }
+
+    fn complete(&self, res: Result<()>) {
+        *self.result.lock().unwrap_or_else(PoisonError::into_inner) = Some(res);
+        let _ = unsafe { SetEvent(self.event.0) };
+    }
+}
+
+/// Waits for the STA thread to finish setup, while keeping the UI message pump alive.
+///
+/// # Why we replaced `mpsc::sync_channel` with `MsgWaitForMultipleObjects`
+///
+/// 1. `mpsc::recv()` only notices thread death if Rust runs `Drop` (normal panic). If an AV/EDR
+///    force-kills the thread (`TerminateThread`), `Drop` never runs and `recv()` hangs forever.
+/// 2. `IFileOpenDialog` is a massive Shell component that drags in IME (input methods), UI Automation,
+///    and 3rd-party Shell extensions (7-Zip, cloud drives, etc.) during COM setup. Those modules
+///    often send synchronous `SendMessage` queries (e.g., asking for fonts, DPI, or broadcasts)
+///    to our main `host_hwnd`! If the main thread sleeps blindly inside `recv()`, it won't answer
+///    those messages, causing both threads to deadlock inside `WM_CREATE`.
+///
+/// # How the Reentrant Message Pump Solves Deadlocks
+///
+/// Even though the main thread is currently paused inside `on_create()` (halfway through `wnd_proc`),
+/// calling `DispatchMessageW` here safely triggers a **reentrant nested call** to `wnd_proc` on the
+/// same stack. It handles the incoming query (usually falling through to `DefWindowProcW`), replies
+/// to the waiting STA thread to unblock it, and cleanly unwinds back here to resume waiting!
+///
+/// # Flow
+///
+/// ```text
+/// Listen to 3 signals simultaneously via `MsgWaitForMultipleObjects`:
+/// handles = [0: signal.event (Green Light), 1: thread_handle (OS Thread Life)] + QS_ALLINPUT
+/// │
+/// ├── 0. `WAIT_OBJECT_0` (Green light turned on by `init_signal.complete()`)
+/// │    └──> STA thread finished setup! Open `signal.result` drawer and return Ok / Err.
+/// │
+/// ├── 1. `WAIT_OBJECT_0 + 1` (Thread handle signaled by Windows Kernel)
+/// │    └──> STA thread died prematurely (even if force-killed without Rust Drop)!
+/// │         OS Kernel notifies us in 0ms -> bail out immediately with `Err(E_FAIL)`.
+/// │
+/// ├── 2. `WAIT_OBJECT_0 + handles.len()` (New UI message arrived in main thread's inbox)
+/// │    └──> Drain all queued messages via non-blocking `PeekMessageW(..., PM_REMOVE)`:
+/// │         ├── If `WM_QUIT` -> re-post `PostQuitMessage` with exit code & bail out (`E_FAIL`).
+/// │         └── Otherwise -> `TranslateMessage` / `DispatchMessageW`
+/// │             └──> Re-enters `wnd_proc` on the call stack, answers the query via `DefWindowProcW`,
+/// │                  unblocks the sender, and unwinds back here to `continue` waiting!
+/// │
+/// └── 3. `WAIT_FAILED` / unexpected return
+///      └──> API error or abnormal wait state -> bail out with thread error / `E_FAIL`.
+/// ```
+fn wait_for_init(signal: &InitSignal, thread_handle: HANDLE) -> Result<()> {
+    let handles = [signal.event.0, thread_handle];
+    let event_signaled = WAIT_OBJECT_0;
+    let thread_terminated = WAIT_EVENT(WAIT_OBJECT_0.0 + 1);
+    let ui_message = WAIT_EVENT(WAIT_OBJECT_0.0 + handles.len() as u32);
+
+    loop {
+        let wait =
+            unsafe { MsgWaitForMultipleObjects(Some(&handles), false, INFINITE, QS_ALLINPUT) };
+        if wait == event_signaled {
+            return signal
+                .result
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take()
+                .unwrap_or_else(|| Err(E_FAIL.into()));
+        }
+        if wait == thread_terminated {
+            return Err(E_FAIL.into());
+        }
+        if wait == ui_message {
+            let mut msg = MSG::default();
+            while unsafe { PeekMessageW(&raw mut msg, None, 0, 0, PM_REMOVE) }.as_bool() {
+                if msg.message == WM_QUIT {
+                    unsafe { PostQuitMessage(msg.wParam.0 as i32) };
+                    return Err(E_FAIL.into());
+                }
+                let _ = unsafe { TranslateMessage(&raw const msg) };
+                unsafe { DispatchMessageW(&raw const msg) };
+            }
+            continue;
+        }
+        if wait == WAIT_FAILED {
+            return Err(windows::core::Error::from_thread());
+        }
+        return Err(E_FAIL.into());
+    }
+}
+
 fn run_dialog_sta_thread(
     host_hwnd_raw: usize,
     initial_agile: &AgileReference<IShellItem>,
@@ -205,12 +335,12 @@ fn run_dialog_sta_thread(
     ignore_next_folder: Arc<Mutex<Option<AgileReference<IShellItem>>>>,
     pending_folder: Arc<Mutex<Option<AgileReference<IShellItem>>>>,
     on_folder_change: Box<dyn Fn(&IShellItem) + Send + Sync>,
-    init_tx: &mpsc::SyncSender<Result<()>>,
+    init_signal: &InitSignal,
 ) {
     let _com = match ComGuard::new() {
         Ok(guard) => guard,
         Err(err) => {
-            let _ = init_tx.send(Err(err));
+            init_signal.complete(Err(err));
             return;
         }
     };
@@ -241,11 +371,11 @@ fn run_dialog_sta_thread(
 
     let (dialog, cookie) = match setup {
         Ok(pair) => {
-            let _ = init_tx.send(Ok(()));
+            init_signal.complete(Ok(()));
             pair
         }
         Err(err) => {
-            let _ = init_tx.send(Err(err));
+            init_signal.complete(Err(err));
             return;
         }
     };

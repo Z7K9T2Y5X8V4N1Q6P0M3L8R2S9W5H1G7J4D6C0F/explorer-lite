@@ -260,11 +260,13 @@ impl WindowHandler for AppController {
     /// │
     /// ├── 2. [Main Thread] `on_create()` spawns both controls
     /// │    ├──> Creates bottom `ShellBrowser::new()` on this main thread
-    /// │    └──> Calls `AddressBar::new()` -> spawns `"address-bar-sta"` thread & waits at `init_rx.recv()`
+    /// │    └──> Calls `AddressBar::new()` -> spawns `"address-bar-sta"` thread & blocks at `wait_for_init()`
+    /// │         (Pumps UI messages to prevent deadlocks if COM setup queries `host_hwnd` via `SendMessage`!)
     /// │         └──> [STA Thread] `run_dialog_sta_thread()`:
     /// │              ├── Sets up STA COM (`ComGuard`) & thread DWM hook (disables dialog popup animation)
     /// │              ├── Creates `IFileOpenDialog` & hooks up `DialogEvents`
-    /// │              └── Sends `Ok(())` -> main thread wakes up & `on_create()` returns!
+    /// │              └── Calls `init_signal.complete(Ok(()))` (stashes result & sets Event green light)
+    /// │                  └──> Unblocks `wait_for_init()` -> `AddressBar::new()` returns!
     /// │                  (Note: at this exact moment, `AddressBar` is just an empty shell; `dlg_hwnd` is still 0!)
     /// │
     /// ├── 3. [Parallel Race: Both threads now run at the SAME time!]
