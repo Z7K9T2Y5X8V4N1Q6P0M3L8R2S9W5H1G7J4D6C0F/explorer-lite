@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicI32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::JoinHandle;
 use windows::Win32::Foundation::{
-    CloseHandle, E_FAIL, E_NOTIMPL, HANDLE, HWND, LPARAM, LRESULT, RECT, WAIT_EVENT, WAIT_FAILED,
+    CloseHandle, E_FAIL, HANDLE, HWND, LPARAM, LRESULT, RECT, S_FALSE, WAIT_EVENT, WAIT_FAILED,
     WAIT_OBJECT_0, WPARAM,
 };
 use windows::Win32::Graphics::Gdi::{CreateRectRgn, DeleteObject, SetWindowRgn};
@@ -18,7 +18,7 @@ use windows::Win32::System::Threading::{CreateEventW, INFINITE, SetEvent};
 use windows::Win32::UI::Controls::{
     NMHDR, RBN_HEIGHTCHANGE, TB_GETBUTTON, TBBUTTON, TBSTATE_ENABLED,
 };
-use windows::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
+use windows::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, IsWindowEnabled};
 use windows::Win32::UI::Shell::{
     DefSubclassProc, FDE_OVERWRITE_RESPONSE, FDE_SHAREVIOLATION_RESPONSE, FDEOR_DEFAULT,
     FDESVR_DEFAULT, FOS_PATHMUSTEXIST, FOS_PICKFOLDERS, FileOpenDialog, IFileDialog,
@@ -28,19 +28,20 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::{
     BN_CLICKED, DispatchMessageW, EndMenu, GW_CHILD, GW_HWNDNEXT, GWL_EXSTYLE, GWL_STYLE,
     GetClassNameW, GetClientRect, GetParent, GetWindow, GetWindowLongW, GetWindowRect, HWND_BOTTOM,
-    IDCANCEL, IsWindowVisible, MSG, MoveWindow, MsgWaitForMultipleObjects, PM_REMOVE, PeekMessageW,
-    PostMessageW, PostQuitMessage, QS_ALLINPUT, SW_HIDE, SWP_HIDEWINDOW, SWP_NOMOVE, SWP_NOREDRAW,
-    SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SendMessageW, SetParent, SetWindowLongW, ShowWindow,
-    TranslateMessage, WINDOWPOS, WM_APP, WM_COMMAND, WM_NCDESTROY, WM_NOTIFY, WM_QUIT, WM_SIZE,
-    WM_WINDOWPOSCHANGED, WM_WINDOWPOSCHANGING, WS_CAPTION, WS_CHILD, WS_CLIPSIBLINGS,
-    WS_EX_CLIENTEDGE, WS_EX_DLGMODALFRAME, WS_EX_WINDOWEDGE, WS_MAXIMIZEBOX, WS_MINIMIZEBOX,
-    WS_POPUP, WS_SYSMENU, WS_THICKFRAME, WS_VISIBLE,
+    IDCANCEL, IDOK, IsWindowVisible, MSG, MoveWindow, MsgWaitForMultipleObjects, PM_REMOVE,
+    PeekMessageW, PostMessageW, PostQuitMessage, QS_ALLINPUT, SW_HIDE, SWP_HIDEWINDOW, SWP_NOMOVE,
+    SWP_NOREDRAW, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SendMessageW, SetParent,
+    SetWindowLongW, ShowWindow, TranslateMessage, WINDOWPOS, WM_APP, WM_COMMAND, WM_ENABLE,
+    WM_NCDESTROY, WM_NOTIFY, WM_QUIT, WM_SIZE, WM_WINDOWPOSCHANGED, WM_WINDOWPOSCHANGING,
+    WS_CAPTION, WS_CHILD, WS_CLIPSIBLINGS, WS_EX_CLIENTEDGE, WS_EX_DLGMODALFRAME, WS_EX_WINDOWEDGE,
+    WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU, WS_THICKFRAME, WS_VISIBLE,
 };
 use windows::core::{AgileReference, Interface, Ref, Result, implement};
 
 const SUBCLASS_ID: usize = 1;
 const FROZEN_CHILD_SUBCLASS_ID: usize = 2;
 const ADDRESS_BAND_SUBCLASS_ID: usize = 3;
+const DISABLED_CHILD_SUBCLASS_ID: usize = 4;
 
 // Undocumented internal command ID emitted by `ExplorerFrame`'s `Address Band Root` toolbar for the Refresh button.
 const CMD_ADDRESS_BAR_REFRESH: u16 = 0x0066;
@@ -582,11 +583,40 @@ fn isolate_rebar_only(dlg_hwnd: HWND, state: &mut SubclassState) {
     while !child.0.is_null() {
         // Only act on children that are currently visible (handles late-shown controls cheaply).
         if child != top && unsafe { IsWindowVisible(child).as_bool() } {
-            let _ = unsafe { ShowWindow(child, SW_HIDE) };
-            let _ = unsafe { EnableWindow(child, false) };
-            let _ = unsafe {
-                SetWindowSubclass(child, Some(frozen_child_proc), FROZEN_CHILD_SUBCLASS_ID, 0)
-            };
+            unsafe {
+                let _ = ShowWindow(child, SW_HIDE);
+                let _ = EnableWindow(child, false);
+                let _ =
+                    SetWindowSubclass(child, Some(frozen_child_proc), FROZEN_CHILD_SUBCLASS_ID, 0);
+            }
+        }
+        child = unsafe { GetWindow(child, GW_HWNDNEXT).unwrap_or_default() };
+    }
+
+    disable_controls_outside(dlg_hwnd, top);
+}
+
+/// Recursively disables (`WS_DISABLED`) and subclasses every control outside `top`
+/// (`ReBarWindow32` subtree) so they can never receive keyboard focus.
+///
+/// This prevents `Tab` and `Shift+Tab` keys from landing on hidden dialog controls,
+/// while `disabled_child_proc` ensures the dialog cannot internally re-enable them.
+fn disable_controls_outside(parent: HWND, top: HWND) {
+    let mut child = unsafe { GetWindow(parent, GW_CHILD).unwrap_or_default() };
+    while !child.0.is_null() {
+        if child != top {
+            if unsafe { IsWindowEnabled(child).as_bool() } {
+                unsafe {
+                    let _ = EnableWindow(child, false);
+                    let _ = SetWindowSubclass(
+                        child,
+                        Some(disabled_child_proc),
+                        DISABLED_CHILD_SUBCLASS_ID,
+                        0,
+                    );
+                }
+            }
+            disable_controls_outside(child, top);
         }
         child = unsafe { GetWindow(child, GW_HWNDNEXT).unwrap_or_default() };
     }
@@ -604,7 +634,8 @@ struct DialogEvents {
 
 impl IFileDialogEvents_Impl for DialogEvents_Impl {
     fn OnFileOk(&self, _pfd: Ref<IFileDialog>) -> Result<()> {
-        Err(E_NOTIMPL.into())
+        // Refuse OK (S_FALSE) so pressing Enter on a ReBar control can never accept & close the embedded dialog.
+        Err(S_FALSE.into())
     }
 
     fn OnFolderChanging(&self, _: Ref<IFileDialog>, _: Ref<IShellItem>) -> Result<()> {
@@ -771,6 +802,42 @@ unsafe extern "system" fn address_band_proc(
     unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) }
 }
 
+unsafe extern "system" fn disabled_child_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+    uid_subclass: usize,
+    _dw_ref_data: usize,
+) -> LRESULT {
+    match msg {
+        // `IFileOpenDialog` internally tries to re-enable hidden controls (such as Open/Cancel
+        // buttons, filename inputs) via `EnableWindow(..., TRUE)` whenever folders change or
+        // user interaction occurs.
+        //
+        // In `WM_ENABLE`:
+        // - `wparam != 0`: The window is being enabled.
+        // - `wparam == 0`: The window is being disabled.
+        //
+        // # Why `if wparam.0 != 0` is required:
+        // 1. One-way suppression: We only intercept attempts to enable the control, immediately
+        //    forcing it back to disabled and consuming the message.
+        // 2. Recursion guard: Calling `EnableWindow(hwnd, false)` synchronously emits another
+        //    `WM_ENABLE` with `wparam == 0`. Filtering out `wparam == 0` breaks the feedback loop
+        //    and prevents an immediate stack overflow crash.
+        WM_ENABLE if wparam.0 != 0 => {
+            let _ = unsafe { EnableWindow(hwnd, false) };
+            return LRESULT(0);
+        }
+        WM_NCDESTROY => unsafe {
+            let _ = RemoveWindowSubclass(hwnd, Some(disabled_child_proc), uid_subclass);
+        },
+        _ => {}
+    }
+
+    unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) }
+}
+
 unsafe extern "system" fn frozen_child_proc(
     hwnd: HWND,
     msg: u32,
@@ -901,6 +968,14 @@ unsafe extern "system" fn dlg_subclass_proc(
                     let _ =
                         PostMessageW(Some(state.host_hwnd), WM_APP_LAYOUT, WPARAM(0), LPARAM(0));
                 }
+            }
+        }
+        WM_COMMAND => {
+            let cmd_id = (wparam.0) as u16;
+            let notify = (wparam.0 >> 16) as u16;
+            if cmd_id == IDOK.0 as u16 && notify == BN_CLICKED as u16 {
+                // Swallow accidental default-button (IDOK) activation from Tab + Enter in the address bar.
+                return LRESULT(0);
             }
         }
         WM_APP_RESIZE => {
