@@ -22,8 +22,7 @@ use windows::core::{GUID, PCWSTR, Ref, Result, implement, w};
 use winreg::RegKey;
 use winreg::enums::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE};
 
-const EXPLORER_ADVANCED_KEY: &str =
-    "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Advanced";
+const EXPLORER_ADVANCED_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced";
 
 const HOME_FOLDER_URI: PCWSTR = w!("shell:::{f874310e-b6b7-47dc-bc84-b9e6b38f5903}");
 const QUICK_ACCESS_URI: PCWSTR = w!("shell:::{679f85cb-0220-4080-b29b-5540cc05aab6}");

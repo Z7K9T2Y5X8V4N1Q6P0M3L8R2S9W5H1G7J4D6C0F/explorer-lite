@@ -11,6 +11,7 @@ use crate::core::hook::HookGuard;
 use crate::shell::appearance::WindowAppearance;
 use crate::shell::browser::{ShellBrowser, default_launch_folder};
 use crate::shell::dialog::{AddressBar, WM_APP_DIALOG_CLOSED, WM_APP_LAYOUT, WM_APP_REFRESH};
+use crate::shell::sound::play_navigation_sound;
 use crate::ui::placement::{restore_window_placement, save_window_placement};
 use crate::ui::window::{MainWindow, WindowHandler};
 use std::collections::VecDeque;
@@ -170,12 +171,13 @@ impl AppController {
                     };
                     self.current_folder = Some(folder.clone());
                     self.appearance.update(hwnd, &folder);
-                    if let Some(shell_browser) = self.shell_browser.as_ref()
-                        &&
-                       // Trigger OnNavigationComplete event.
-                        let Err(err) = shell_browser.browse_to_item(&folder)
-                    {
-                        log::warn!("IExplorerBrowser::BrowseToObject failed: {err:?}");
+                    if let Some(shell_browser) = self.shell_browser.as_ref() {
+                        // Trigger OnNavigationComplete event.
+                        if let Err(err) = shell_browser.browse_to_item(&folder) {
+                            log::warn!("IExplorerBrowser::BrowseToObject failed: {err:?}");
+                        } else {
+                            play_navigation_sound();
+                        }
                     }
                 }
                 AppEvent::ShellBrowserNavigated(item) => {
@@ -187,6 +189,7 @@ impl AppController {
                     }
                     self.current_folder = Some(item.clone());
                     self.appearance.update(hwnd, &item);
+                    play_navigation_sound();
                     if let Some(address_bar) = self.address_bar.as_ref()
                         &&
                         // Trigger OnFolderChange event.
