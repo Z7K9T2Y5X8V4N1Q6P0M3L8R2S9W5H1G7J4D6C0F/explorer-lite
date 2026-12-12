@@ -14,9 +14,11 @@ use crate::shell::dialog::{AddressBar, WM_APP_DIALOG_CLOSED, WM_APP_LAYOUT, WM_A
 use crate::shell::sound::play_navigation_sound;
 use crate::ui::placement::{restore_window_placement, save_window_placement};
 use crate::ui::window::{MainWindow, WindowHandler};
+use std::cell::Cell;
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, PoisonError};
-use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
+use std::time::{Duration, Instant};
+use windows::Win32::Foundation::{ERROR_BUSY, HWND, LPARAM, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::UpdateWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, VK_CONTROL, VK_F5, VK_MENU, VK_SHIFT, VK_W,
@@ -28,11 +30,13 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::{AgileReference, Result};
 
 const WM_APP_EVENT: u32 = WM_APP + 3;
+const BACKSPACE_COOLDOWN: Duration = Duration::from_millis(180);
 
 /// High-level UI events routed to `AppController`.
 enum AppEvent {
     AddressBarNavigated(AgileReference<IShellItem>),
     ShellBrowserNavigated(AgileReference<IShellItem>),
+    ShellBrowserNavigationFailed,
 }
 
 /// Lightweight thread-safe event queue that wakes the host window via `PostMessageW`.
@@ -80,6 +84,8 @@ pub struct AppController {
     address_bar: Option<AddressBar>,
     events: Option<EventQueue>,
     current_folder: Option<IShellItem>,
+    pending_browse: Option<IShellItem>,
+    last_backspace_at: Cell<Option<Instant>>,
     appearance: WindowAppearance,
     shown: bool,
 }
@@ -114,50 +120,43 @@ impl AppController {
             })
     }
 
-    /// Keeps the top address bar (`IFileDialog`) and bottom file view (`IExplorerBrowser`) in sync.
-    ///
-    /// # Why echo suppression is needed
-    ///
-    /// Both `IFileDialog` and `IExplorerBrowser` cannot distinguish between user-driven navigation
-    /// and programmatic calls (`SetFolder` / `BrowseToObject`). They unconditionally fire
-    /// `OnFolderChange` / `OnNavigationComplete` whenever a folder change finishes.
-    /// Without suppression, they would ping-pong each other into an infinite loop:
-    /// `AddressBar` -> `ShellBrowser` -> `AddressBar` -> `ShellBrowser`...
-    ///
-    /// The synchronization flow is split into two routes:
-    ///
-    /// ```text
-    /// Route 1: User navigates from the top address bar (typing a path / clicking breadcrumbs)
-    /// │
-    /// ├── 1. IFileDialog fires OnFolderChange
-    /// │    └──> Push AddressBarNavigated + post WM_APP_EVENT
-    /// │
-    /// ├── 2. drain_events handles AddressBarNavigated (no same-folder check, so clicking the
-    /// │    │ current breadcrumb still reloads the view like native Explorer)
-    /// │    ├──> Update current_folder and call shell_browser.browse_to_item()
-    /// │    └──> IExplorerBrowser finishes navigating and fires OnNavigationComplete (echo)
-    /// │
-    /// └── 3. Echo enters drain_events as ShellBrowserNavigated
-    ///      └──> is_current_folder() == true -> continue / drop (sync complete)
-    /// ```
-    ///
-    /// ```text
-    /// Route 2: User navigates from the bottom file view (double-clicking / tree / Back & Forward)
-    /// │
-    /// ├── 1. IExplorerBrowser fires OnNavigationComplete
-    /// │    └──> Push ShellBrowserNavigated + post WM_APP_EVENT
-    /// │
-    /// ├── 2. drain_events handles ShellBrowserNavigated
-    /// │    ├──> is_current_folder() == true  -> continue / drop (suppresses echo / same-folder)
-    /// │    └──> is_current_folder() == false -> update current_folder and call address_bar.set_folder()
-    /// │
-    /// ├── 3. set_folder() performs passive sync
-    /// │    ├──> Store target in ignore_next_folder beforehand (cleared if SetFolder fails)
-    /// │    └──> Call IFileDialog::SetFolder(), which triggers OnFolderChange (echo)
-    /// │
-    /// └── 4. OnFolderChange handles the echo
-    ///      └──> Matches & clears ignore_next_folder -> swallowed immediately, never queued (sync complete)
-    /// ```
+    fn browse_or_defer(&mut self, hwnd: HWND, folder: IShellItem) {
+        let Some(shell_browser) = self.shell_browser.as_ref() else {
+            return;
+        };
+        if shell_browser.is_navigating() {
+            self.pending_browse = Some(folder);
+            return;
+        }
+        // Trigger OnNavigationComplete event.
+        if let Err(err) = shell_browser.browse_to_item(&folder) {
+            if err.code() == ERROR_BUSY.to_hresult() {
+                log::debug!("IExplorerBrowser::BrowseToObject busy, deferring navigation");
+                self.pending_browse = Some(folder);
+            } else {
+                log::warn!("IExplorerBrowser::BrowseToObject failed: {err:?}");
+            }
+        } else {
+            self.current_folder = Some(folder.clone());
+            self.appearance.update(hwnd, &folder);
+            play_navigation_sound();
+        }
+    }
+
+    fn flush_pending_browse(&mut self, hwnd: HWND) {
+        let is_navigating = self
+            .shell_browser
+            .as_ref()
+            .is_some_and(ShellBrowser::is_navigating);
+        if is_navigating {
+            return;
+        }
+        if let Some(pending) = self.pending_browse.take() {
+            self.browse_or_defer(hwnd, pending);
+        }
+    }
+
+    // TODO(docs)
     fn drain_events(&mut self, hwnd: HWND) {
         let Some(queue) = self.events.clone() else {
             return;
@@ -166,21 +165,16 @@ impl AppController {
         while let Some(event) = queue.pop() {
             match event {
                 AppEvent::AddressBarNavigated(folder) => {
+                    // Ignore ghost events: if the user closed the window while this event
+                    // was queued, the background STA thread already died and this COM object
+                    // is a corpse. Skip it instead of crashing. (Also covers unplugged USBs).
                     let Ok(folder) = folder.resolve() else {
                         continue;
                     };
-                    self.current_folder = Some(folder.clone());
-                    self.appearance.update(hwnd, &folder);
-                    if let Some(shell_browser) = self.shell_browser.as_ref() {
-                        // Trigger OnNavigationComplete event.
-                        if let Err(err) = shell_browser.browse_to_item(&folder) {
-                            log::warn!("IExplorerBrowser::BrowseToObject failed: {err:?}");
-                        } else {
-                            play_navigation_sound();
-                        }
-                    }
+                    self.browse_or_defer(hwnd, folder);
                 }
                 AppEvent::ShellBrowserNavigated(item) => {
+                    // Same ghost-event defense: safely discard if the COM item died before reaching here.
                     let Ok(item) = item.resolve() else {
                         continue;
                     };
@@ -198,8 +192,11 @@ impl AppController {
                         log::warn!("IFileDialog::SetFolder failed: {err:?}");
                     }
                 }
+                AppEvent::ShellBrowserNavigationFailed => {}
             }
         }
+
+        self.flush_pending_browse(hwnd);
     }
 }
 
@@ -209,13 +206,21 @@ impl WindowHandler for AppController {
         let events = EventQueue::new(hwnd);
 
         let shell_browser_events = events.clone();
-        let shell_browser = ShellBrowser::new(hwnd, &client_rect, move |item| {
-            if let Ok(agile) = AgileReference::new(item).inspect_err(|err| {
-                log::warn!("Failed to create AgileReference for ShellBrowser item: {err:?}");
-            }) {
-                shell_browser_events.push(AppEvent::ShellBrowserNavigated(agile));
-            }
-        })?;
+        let shell_browser_failed_events = events.clone();
+        let shell_browser = ShellBrowser::new(
+            hwnd,
+            &client_rect,
+            move |item| {
+                if let Ok(agile) = AgileReference::new(item).inspect_err(|err| {
+                    log::warn!("Failed to create AgileReference for ShellBrowser item: {err:?}");
+                }) {
+                    shell_browser_events.push(AppEvent::ShellBrowserNavigated(agile));
+                }
+            },
+            move || {
+                shell_browser_failed_events.push(AppEvent::ShellBrowserNavigationFailed);
+            },
+        )?;
 
         let initial_folder = default_launch_folder()?;
         shell_browser.browse_to_item(&initial_folder)?;
@@ -407,7 +412,22 @@ impl WindowHandler for AppController {
                 return true;
             }
             if shell_browser.is_view_backspace(msg) {
-                if let Some(address_bar) = self.address_bar.as_ref() {
+                // # Throttle Backspace repeat-rate
+                //
+                // Holding down the key triggers rapid auto-repeat keystrokes every ~30ms.
+                // Check if (now - last_press >= 180ms) or first press:
+                // - If < 180ms: drop the key to prevent leaping back multiple history levels at once.
+                // - If >= 180ms: record timestamp and trigger back navigation.
+                let now = Instant::now();
+                let cooldown_ok = self
+                    .last_backspace_at
+                    .get()
+                    .is_none_or(|prev| now.duration_since(prev) >= BACKSPACE_COOLDOWN);
+                if cooldown_ok
+                    && !shell_browser.is_navigating()
+                    && let Some(address_bar) = self.address_bar.as_ref()
+                {
+                    self.last_backspace_at.set(Some(now));
                     address_bar.go_back();
                 }
                 return true;

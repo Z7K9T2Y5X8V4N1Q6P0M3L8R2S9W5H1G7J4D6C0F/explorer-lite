@@ -1,6 +1,8 @@
 //! Safe wrapper around Windows `IExplorerBrowser`.
 
 use crate::core::com::CoTaskMem;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use windows::Win32::Foundation::{E_ABORT, HWND, RECT, S_OK};
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -36,6 +38,7 @@ const CONTROL_PANEL_GUIDS: [&[u8]; 2] = [
 pub struct ShellBrowser {
     browser: IExplorerBrowser,
     cookie: Option<u32>,
+    navigating: Arc<AtomicBool>,
 }
 
 impl Drop for ShellBrowser {
@@ -54,6 +57,7 @@ impl ShellBrowser {
         parent: HWND,
         initial_rect: &RECT,
         on_navigate: impl Fn(&IShellItem) + Send + Sync + 'static,
+        on_navigation_failed: impl Fn() + Send + Sync + 'static,
     ) -> Result<Self> {
         let browser: IExplorerBrowser =
             unsafe { CoCreateInstance(&ExplorerBrowser, None, CLSCTX_INPROC_SERVER)? };
@@ -69,13 +73,26 @@ impl ShellBrowser {
             browser.SetPropertyBag(w!("ExplorerLite.ViewState"))?;
         }
 
+        let navigating = Arc::new(AtomicBool::new(false));
         let events: IExplorerBrowserEvents = BrowserEvents {
             on_navigate: Box::new(on_navigate),
+            on_navigation_failed: Box::new(on_navigation_failed),
+            navigating: navigating.clone(),
         }
         .into();
         let cookie = unsafe { browser.Advise(&events).ok() };
 
-        Ok(Self { browser, cookie })
+        Ok(Self {
+            browser,
+            cookie,
+            navigating,
+        })
+    }
+
+    /// Returns `true` if `IExplorerBrowser` currently has a navigation in flight.
+    #[must_use]
+    pub fn is_navigating(&self) -> bool {
+        self.navigating.load(Ordering::Acquire)
     }
 
     /// Resizes the explorer browser view to match the provided bounding rectangle.
@@ -319,6 +336,8 @@ fn parse_shell_item(path: PCWSTR) -> Result<IShellItem> {
 #[implement(IExplorerBrowserEvents)]
 struct BrowserEvents {
     on_navigate: Box<dyn Fn(&IShellItem) + Send + Sync>,
+    on_navigation_failed: Box<dyn Fn() + Send + Sync>,
+    navigating: Arc<AtomicBool>,
 }
 
 impl IExplorerBrowserEvents_Impl for BrowserEvents_Impl {
@@ -329,6 +348,7 @@ impl IExplorerBrowserEvents_Impl for BrowserEvents_Impl {
         {
             return Err(E_ABORT.into());
         }
+        self.navigating.store(true, Ordering::Release);
         Ok(())
     }
 
@@ -337,6 +357,7 @@ impl IExplorerBrowserEvents_Impl for BrowserEvents_Impl {
     }
 
     fn OnNavigationComplete(&self, pidlfolder: *const ITEMIDLIST) -> Result<()> {
+        self.navigating.store(false, Ordering::Release);
         if !pidlfolder.is_null()
             && let Ok(item) = unsafe { SHCreateItemFromIDList::<IShellItem>(pidlfolder) }
         {
@@ -347,6 +368,8 @@ impl IExplorerBrowserEvents_Impl for BrowserEvents_Impl {
     }
 
     fn OnNavigationFailed(&self, _pidlfolder: *const ITEMIDLIST) -> Result<()> {
+        self.navigating.store(false, Ordering::Release);
+        (self.on_navigation_failed)();
         Ok(())
     }
 }
