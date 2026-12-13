@@ -1,6 +1,6 @@
 [package]
 name = "explorer-lite"
-version = "0.1.21"
+version = "0.1.22"
 edition = "2024"
 description = "\"Native\" file manager for Windows"
 readme = "README.md"

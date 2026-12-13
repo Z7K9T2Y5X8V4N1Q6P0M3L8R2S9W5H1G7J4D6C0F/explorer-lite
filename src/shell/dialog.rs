@@ -11,7 +11,10 @@ use windows::Win32::Foundation::{
     CloseHandle, E_FAIL, HANDLE, HWND, LPARAM, LRESULT, RECT, S_FALSE, WAIT_EVENT, WAIT_FAILED,
     WAIT_OBJECT_0, WPARAM,
 };
-use windows::Win32::Graphics::Gdi::{CreateRectRgn, DeleteObject, SetWindowRgn};
+use windows::Win32::Graphics::Gdi::{
+    CreateRectRgn, DeleteObject, GetWindowRgnBox, NULLREGION, RDW_ALLCHILDREN, RDW_ERASE,
+    RDW_INVALIDATE, RedrawWindow, SetWindowRgn,
+};
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
 use windows::Win32::System::Ole::IOleWindow;
 use windows::Win32::System::Threading::{CreateEventW, INFINITE, SetEvent};
@@ -28,13 +31,14 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::{
     BN_CLICKED, DispatchMessageW, EndMenu, GW_CHILD, GW_HWNDNEXT, GWL_EXSTYLE, GWL_STYLE,
     GetClassNameW, GetClientRect, GetParent, GetWindow, GetWindowLongW, GetWindowRect, HWND_BOTTOM,
-    IDCANCEL, IDOK, IsWindowVisible, MSG, MoveWindow, MsgWaitForMultipleObjects, PM_REMOVE,
-    PeekMessageW, PostMessageW, PostQuitMessage, QS_ALLINPUT, SW_HIDE, SWP_HIDEWINDOW, SWP_NOMOVE,
-    SWP_NOREDRAW, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SendMessageW, SetParent,
-    SetWindowLongW, ShowWindow, TranslateMessage, WINDOWPOS, WM_APP, WM_COMMAND, WM_ENABLE,
-    WM_NCDESTROY, WM_NOTIFY, WM_QUIT, WM_SIZE, WM_WINDOWPOSCHANGED, WM_WINDOWPOSCHANGING,
-    WS_CAPTION, WS_CHILD, WS_CLIPSIBLINGS, WS_EX_CLIENTEDGE, WS_EX_DLGMODALFRAME, WS_EX_WINDOWEDGE,
-    WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU, WS_THICKFRAME, WS_VISIBLE,
+    HWND_TOP, IDCANCEL, IDOK, IsWindowVisible, MSG, MoveWindow, MsgWaitForMultipleObjects,
+    PM_REMOVE, PeekMessageW, PostMessageW, PostQuitMessage, QS_ALLINPUT, STYLESTRUCT, SW_HIDE,
+    SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
+    SendMessageW, SetParent, SetWindowLongW, SetWindowPos, ShowWindow, TranslateMessage, WINDOWPOS,
+    WM_APP, WM_COMMAND, WM_ENABLE, WM_NCDESTROY, WM_NOTIFY, WM_QUIT, WM_SHOWWINDOW, WM_SIZE,
+    WM_STYLECHANGING, WM_WINDOWPOSCHANGED, WM_WINDOWPOSCHANGING, WS_CAPTION, WS_CHILD,
+    WS_CLIPSIBLINGS, WS_EX_CLIENTEDGE, WS_EX_DLGMODALFRAME, WS_EX_WINDOWEDGE, WS_MAXIMIZEBOX,
+    WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU, WS_THICKFRAME, WS_VISIBLE,
 };
 use windows::core::{AgileReference, Interface, Ref, Result, implement};
 
@@ -57,6 +61,7 @@ const WM_APP_SET_FOLDER: u32 = WM_APP + 10;
 const WM_APP_RESIZE: u32 = WM_APP + 11;
 const WM_APP_GO_BACK: u32 = WM_APP + 12;
 const WM_APP_CLOSE: u32 = WM_APP + 13;
+const WM_APP_ISOLATE: u32 = WM_APP + 14;
 
 /// Wraps an embedded `IFileOpenDialog` running on a dedicated STA thread, clipped down to its top `ReBarWindow32`.
 pub struct AddressBar {
@@ -559,18 +564,17 @@ fn isolate_rebar_only(dlg_hwnd: HWND, state: &mut SubclassState) {
     // Only update the clip region when the ReBar height actually changes.
     if bar_height > 0 && bar_height != state.last_rgn_height {
         state.last_rgn_height = bar_height;
-        // "After a successful call to SetWindowRgn, the system owns the region specified
-        // by the region handle hRgn. ... In particular, do not delete this region handle."
-        // Use i16::MAX as width so horizontal resizes don't need a new region;
-        // only delete `rgn` manually if SetWindowRgn fails.
-        // REF: https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-setwindowrgn
+        // Use i16::MAX (32,767px) as width so horizontal resizes don't need a new region,
+        // as this value is wide enough to cover any realistic screen or window width.
         let rgn = unsafe { CreateRectRgn(0, 0, i16::MAX as i32, bar_height) };
         if !rgn.is_invalid() {
+            // "After a successful call to SetWindowRgn, the system owns the region specified
+            // by the region handle hRgn. ... In particular, do not delete this region handle."
+            // only delete `rgn` manually if SetWindowRgn fails.
+            // REF: https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-setwindowrgn
             let ok = unsafe { SetWindowRgn(dlg_hwnd, Some(rgn), false) };
             if ok == 0 {
-                unsafe {
-                    let _ = DeleteObject(rgn.into());
-                }
+                let _ = unsafe { DeleteObject(rgn.into()) };
             }
         }
     }
@@ -579,18 +583,77 @@ fn isolate_rebar_only(dlg_hwnd: HWND, state: &mut SubclassState) {
         return;
     };
 
+    // Guard against ghost flickering from sibling bars (e.g., "Organize / View" CommandBar):
+    // Because the entire dialog is aggressively clipped via `SetWindowRgn` down to only the
+    // height of the address bar (~30-40px), navigating folders triggers the internal Shell
+    // Layout Manager to recalculate control positions under extreme vertical constraints.
+    // In doing so, the system tries to squeeze in the CommandBar, unexpectedly shifting its Y
+    // coordinate up to 0 and internally raising it with `HWND_TOP` to make its buttons visible.
+    //
+    // For a split frame, this causes the CommandBar to pop up and paint over our address bar.
+    // We immediately force our address bar container (`top`) back to the absolute top of the
+    // Z-order before hiding and clipping the sibling controls below, eliminating the visual glitch.
+    let _ = unsafe {
+        SetWindowPos(
+            top,
+            Some(HWND_TOP),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+        )
+    };
+
+    let mut hid_any = false;
     let mut child = unsafe { GetWindow(dlg_hwnd, GW_CHILD).unwrap_or_default() };
     while !child.0.is_null() {
-        // Only act on children that are currently visible (handles late-shown controls cheaply).
-        if child != top && unsafe { IsWindowVisible(child).as_bool() } {
-            unsafe {
-                let _ = ShowWindow(child, SW_HIDE);
-                let _ = EnableWindow(child, false);
-                let _ =
-                    SetWindowSubclass(child, Some(frozen_child_proc), FROZEN_CHILD_SUBCLASS_ID, 0);
+        if child != top {
+            if unsafe { IsWindowVisible(child).as_bool() } {
+                hid_any = true;
+                unsafe {
+                    let _ = ShowWindow(child, SW_HIDE);
+                    let _ = EnableWindow(child, false);
+                }
             }
+            // Strip the child of its rendering surface by setting an empty (0x0) clip region.
+            // Even if the internal dialog attempts to force-show the control for a split frame,
+            // an empty region physically prevents it from painting a single pixel over our ReBar.
+            //
+            // If `GetWindowRgnBox` returns `NULLREGION`, this child has already been stripped to empty;
+            // skip recreating GDI regions redundantly.
+            let mut rgn_box = RECT::default();
+            if unsafe { GetWindowRgnBox(child, &raw mut rgn_box) } != NULLREGION {
+                let empty_rgn = unsafe { CreateRectRgn(0, 0, 0, 0) };
+                if !empty_rgn.is_invalid()
+                    && unsafe { SetWindowRgn(child, Some(empty_rgn), true) } == 0
+                {
+                    let _ = unsafe { DeleteObject(empty_rgn.into()) };
+                }
+            }
+            // Subclass every unwanted control (file list, buttons, etc.) to freeze them.
+            // Whenever the user changes folders, this blocks the system from waking them up,
+            // resizing them, or showing them on screen behind our back.
+            //
+            // No need to check if already hooked: once a control is subclassed with the same
+            // (hwnd, proc, uid), Windows automatically ignores all subsequent subclass attempts,
+            // so spamming this call is completely safe.
+            let _ = unsafe {
+                SetWindowSubclass(child, Some(frozen_child_proc), FROZEN_CHILD_SUBCLASS_ID, 0)
+            };
         }
         child = unsafe { GetWindow(child, GW_HWNDNEXT).unwrap_or_default() };
+    }
+
+    if hid_any {
+        let _ = unsafe {
+            RedrawWindow(
+                Some(top),
+                None,
+                None,
+                RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN,
+            )
+        };
     }
 
     disable_controls_outside(dlg_hwnd, top);
@@ -720,6 +783,21 @@ impl IFileDialogEvents_Impl for DialogEvents_Impl {
         }
 
         if !first_attach && let Ok(folder) = unsafe { dialog.GetFolder() } {
+            // DO NOT call `isolate_rebar_only` directly here! The system is in an unstable state
+            // transition; mutating layouts synchronously causes reentrancy crashes.
+            // We post `WM_APP_ISOLATE` to queue up the isolation pass at the very back of the line,
+            // letting Windows finish its active work before we clean up the layout.
+            let dlg_hwnd_raw = self.dlg_hwnd.load(Ordering::Acquire);
+            if dlg_hwnd_raw != 0 {
+                let _ = unsafe {
+                    PostMessageW(
+                        Some(HWND(dlg_hwnd_raw as *mut _)),
+                        WM_APP_ISOLATE,
+                        WPARAM(0),
+                        LPARAM(0),
+                    )
+                };
+            }
             // Swallow the echo `OnFolderChange` from our own `set_folder()` call
             // (see `AppController::drain_events` in `src/main.rs` for the full echo-suppression flow).
             //
@@ -853,12 +931,32 @@ unsafe extern "system" fn frozen_child_proc(
         // so intercept them right here to keep them hidden forever.
         WM_WINDOWPOSCHANGING => {
             if let Some(wp) = unsafe { (lparam.0 as *mut WINDOWPOS).as_mut() } {
-                wp.flags = (wp.flags & !SWP_SHOWWINDOW)
-                    | SWP_NOSIZE
-                    | SWP_NOMOVE
-                    | SWP_NOREDRAW
-                    | SWP_HIDEWINDOW;
+                if (wp.flags.0 & SWP_SHOWWINDOW.0) != 0
+                    && let Ok(parent) = unsafe { GetParent(hwnd) }
+                {
+                    let _ =
+                        unsafe { PostMessageW(Some(parent), WM_APP_ISOLATE, WPARAM(0), LPARAM(0)) };
+                }
+                wp.flags = (wp.flags & !SWP_SHOWWINDOW) | SWP_NOSIZE | SWP_NOMOVE | SWP_HIDEWINDOW;
                 return LRESULT(0);
+            }
+        }
+        // Block direct `ShowWindow(hwnd, SW_SHOW)` calls.
+        // While `WM_WINDOWPOSCHANGING` blocks layout-driven shows, internal dialog code
+        // sometimes bypasses the layout manager and directly forces the control visible
+        // (e.g. on certain folder errors).
+        // If wparam != 0 (window is being shown), force it right back into hiding and consume it.
+        WM_SHOWWINDOW if wparam.0 != 0 => {
+            let _ = unsafe { ShowWindow(hwnd, SW_HIDE) };
+            return LRESULT(0);
+        }
+        // Block stealth attempts to make the control visible via `SetWindowLong(..., GWL_STYLE)`.
+        // Some internal Shell modules or 3rd-party shell extensions try to revive controls by
+        // directly modifying their window style flags rather than calling `ShowWindow`.
+        // We intercept `WM_STYLECHANGING` and strip `WS_VISIBLE` from `styleNew` before it takes effect.
+        WM_STYLECHANGING if wparam.0 as i32 == GWL_STYLE.0 => {
+            if let Some(ss) = unsafe { (lparam.0 as *mut STYLESTRUCT).as_mut() } {
+                ss.styleNew &= !WS_VISIBLE.0;
             }
         }
         WM_SIZE => return LRESULT(0),
@@ -918,6 +1016,28 @@ fn go_back_in_toolbar(state: &SubclassState) {
                     LPARAM(toolbar.0 as isize),
                 )
             };
+        }
+    }
+}
+
+/// Applies a pending folder change on the dialog STA thread and re-isolates the `ReBar`.
+fn handle_set_folder(hwnd: HWND, state: &mut SubclassState) {
+    let pending = state
+        .pending_folder
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .take();
+    if let Some(agile) = pending
+        && let Ok(folder) = agile.resolve()
+    {
+        if let Err(err) = unsafe { state.dialog.SetFolder(&folder) } {
+            *state
+                .ignore_next_folder_echo
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner) = None;
+            log::warn!("IFileDialog::SetFolder failed: {err:?}");
+        } else {
+            isolate_rebar_only(hwnd, state);
         }
     }
 }
@@ -1020,20 +1140,37 @@ unsafe extern "system" fn dlg_subclass_proc(
             //           We MUST clear `ignore_next_folder_echo = None` right here, otherwise the token
             //           lingers forever and falsely swallows the user's future navigation to D:\Music.
             // ```
-            if let Some(state) = unsafe { (dw_ref_data as *mut SubclassState).as_mut() }
-                && let Some(agile) = state
-                    .pending_folder
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .take()
-                && let Ok(folder) = agile.resolve()
-                && let Err(err) = unsafe { state.dialog.SetFolder(&folder) }
-            {
-                *state
-                    .ignore_next_folder_echo
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner) = None;
-                log::warn!("IFileDialog::SetFolder failed: {err:?}");
+            if let Some(state) = unsafe { (dw_ref_data as *mut SubclassState).as_mut() } {
+                handle_set_folder(hwnd, state);
+            }
+            return LRESULT(0);
+        }
+        // Handles deferred isolation passes triggered by COM notifications (`OnFolderChange`)
+        // or child subclass events (`WM_WINDOWPOSCHANGING`).
+        //
+        // WHY POST ASYNCHRONOUSLY INSTEAD OF CALLING DIRECTLY? (THE REENTRANCY TRAP)
+        // In plain English: Windows runs this dialog on a single thread. When it sends us a
+        // notification like `OnFolderChange`, the system is in the middle of executing a built-in
+        // sequence of internal control operations (loading the view, laying out elements).
+        //
+        // If we directly modify controls (hiding them, resizing them, stripping regions) right inside
+        // this notification callback, Windows mistakenly thinks the layout was refreshed mid-flight.
+        // It immediately kicks off that same internal layout sequence a second time on the exact
+        // same call stack before the first one ever finished!
+        // Two layout passes colliding on the same thread corrupts internal pointers and causes
+        // instant crashes (0xC0000005) or deadlocks.
+        //
+        // Raymond Chen (Microsoft) summarizes this exact pitfall:
+        //   "And (generally speaking) it’s bad form to perform an operation that changes a system’s
+        //    state while it’s notifying you that that very state change is in progress. When the state
+        //    change is in progress, the state is unstable."
+        //   REF: https://devblogs.microsoft.com/oldnewthing/20090420-00/?p=18523/
+        //
+        // Posting `WM_APP_ISOLATE` puts our isolation cleanup at the very end of the message line,
+        // letting Windows completely finish its built-in operations before we sweep the floor.
+        WM_APP_ISOLATE => {
+            if let Some(state) = unsafe { (dw_ref_data as *mut SubclassState).as_mut() } {
+                isolate_rebar_only(hwnd, state);
             }
             return LRESULT(0);
         }
