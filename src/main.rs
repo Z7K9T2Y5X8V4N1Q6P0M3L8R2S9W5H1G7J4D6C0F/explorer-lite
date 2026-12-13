@@ -85,6 +85,7 @@ pub struct AppController {
     events: Option<EventQueue>,
     current_folder: Option<IShellItem>,
     pending_browse: Option<IShellItem>,
+    ignore_next_browse_echo: Option<IShellItem>,
     last_backspace_at: Cell<Option<Instant>>,
     appearance: WindowAppearance,
     shown: bool,
@@ -112,12 +113,15 @@ impl AppController {
         }
     }
 
+    fn is_same_shell_item(a: &IShellItem, b: &IShellItem) -> bool {
+        const ORDER_EQUAL: i32 = 0;
+        unsafe { a.Compare(b, SICHINT_CANONICAL.0 as u32) == Ok(ORDER_EQUAL) }
+    }
+
     fn is_current_folder(&self, item: &IShellItem) -> bool {
         self.current_folder
             .as_ref()
-            .is_some_and(|current_folder| unsafe {
-                current_folder.Compare(item, SICHINT_CANONICAL.0 as u32) == Ok(0)
-            })
+            .is_some_and(|current_folder| Self::is_same_shell_item(current_folder, item))
     }
 
     fn browse_or_defer(&mut self, hwnd: HWND, folder: IShellItem) {
@@ -137,6 +141,7 @@ impl AppController {
                 log::warn!("IExplorerBrowser::BrowseToObject failed: {err:?}");
             }
         } else {
+            self.ignore_next_browse_echo = Some(folder.clone());
             self.current_folder = Some(folder.clone());
             self.appearance.update(hwnd, &folder);
             play_navigation_sound();
@@ -178,13 +183,23 @@ impl AppController {
                     let Ok(item) = item.resolve() else {
                         continue;
                     };
-                    if self.is_current_folder(&item) {
+
+                    // Swallow only the echo from our own `browse_to_item()` call; genuine
+                    // ShellView navigations (even to the same folder via a shortcut) still run.
+                    let is_echo = self
+                        .ignore_next_browse_echo
+                        .take()
+                        .is_some_and(|expected| Self::is_same_shell_item(&expected, &item));
+                    if is_echo {
                         continue;
                     }
+
+                    let folder_changed = !self.is_current_folder(&item);
                     self.current_folder = Some(item.clone());
                     self.appearance.update(hwnd, &item);
                     play_navigation_sound();
-                    if let Some(address_bar) = self.address_bar.as_ref()
+                    if folder_changed
+                        && let Some(address_bar) = self.address_bar.as_ref()
                         &&
                         // Trigger OnFolderChange event.
                         let Err(err) = address_bar.set_folder(&item)
@@ -192,7 +207,9 @@ impl AppController {
                         log::warn!("IFileDialog::SetFolder failed: {err:?}");
                     }
                 }
-                AppEvent::ShellBrowserNavigationFailed => {}
+                AppEvent::ShellBrowserNavigationFailed => {
+                    self.ignore_next_browse_echo = None;
+                }
             }
         }
 
@@ -238,6 +255,7 @@ impl WindowHandler for AppController {
         self.events = Some(events);
         self.shell_browser = Some(shell_browser);
         self.address_bar = Some(address_bar);
+        self.ignore_next_browse_echo = Some(initial_folder.clone());
         self.current_folder = Some(initial_folder);
 
         Ok(())

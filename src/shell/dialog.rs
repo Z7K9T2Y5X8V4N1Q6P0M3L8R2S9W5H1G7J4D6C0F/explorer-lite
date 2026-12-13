@@ -63,7 +63,7 @@ pub struct AddressBar {
     dlg_hwnd: Arc<AtomicUsize>,
     rebar_hwnd: AtomicUsize,
     last_width: AtomicI32,
-    ignore_next_folder: Arc<Mutex<Option<AgileReference<IShellItem>>>>,
+    ignore_next_folder_echo: Arc<Mutex<Option<AgileReference<IShellItem>>>>,
     pending_folder: Arc<Mutex<Option<AgileReference<IShellItem>>>>,
     thread: Option<JoinHandle<()>>,
 }
@@ -89,12 +89,12 @@ impl AddressBar {
         let host_hwnd_raw = host_hwnd.0 as usize;
         let initial_agile = AgileReference::new(initial_folder)?;
         let dlg_hwnd = Arc::new(AtomicUsize::new(0));
-        let ignore_next_folder = Arc::new(Mutex::new(None));
+        let ignore_next_folder_echo = Arc::new(Mutex::new(None));
         let pending_folder = Arc::new(Mutex::new(None));
         let init_signal = Arc::new(InitSignal::new()?);
 
         let thread_dlg_hwnd = dlg_hwnd.clone();
-        let thread_ignore = ignore_next_folder.clone();
+        let thread_ignore = ignore_next_folder_echo.clone();
         let thread_pending = pending_folder.clone();
         let thread_signal = init_signal.clone();
 
@@ -122,7 +122,7 @@ impl AddressBar {
             dlg_hwnd,
             rebar_hwnd: AtomicUsize::new(0),
             last_width: AtomicI32::new(-1),
-            ignore_next_folder,
+            ignore_next_folder_echo,
             pending_folder,
             thread: Some(handle),
         })
@@ -132,7 +132,7 @@ impl AddressBar {
     pub fn set_folder(&self, target: &IShellItem) -> Result<()> {
         let agile = AgileReference::new(target)?;
         *self
-            .ignore_next_folder
+            .ignore_next_folder_echo
             .lock()
             .unwrap_or_else(PoisonError::into_inner) = Some(agile.clone());
         *self
@@ -327,7 +327,7 @@ fn run_dialog_sta_thread(
     host_hwnd_raw: usize,
     initial_agile: &AgileReference<IShellItem>,
     dlg_hwnd: Arc<AtomicUsize>,
-    ignore_next_folder: Arc<Mutex<Option<AgileReference<IShellItem>>>>,
+    ignore_next_folder_echo: Arc<Mutex<Option<AgileReference<IShellItem>>>>,
     pending_folder: Arc<Mutex<Option<AgileReference<IShellItem>>>>,
     on_folder_change: Box<dyn Fn(&IShellItem) + Send + Sync>,
     init_signal: &InitSignal,
@@ -354,7 +354,7 @@ fn run_dialog_sta_thread(
         let events: IFileDialogEvents = DialogEvents {
             host_hwnd: host_hwnd_raw,
             dlg_hwnd,
-            ignore_next_folder,
+            ignore_next_folder_echo,
             pending_folder,
             on_folder_change,
         }
@@ -458,7 +458,7 @@ fn find_child_by_class(parent: HWND, target: &str) -> Option<HWND> {
 struct SubclassState {
     host_hwnd: HWND,
     dialog: IFileDialog,
-    ignore_next_folder: Arc<Mutex<Option<AgileReference<IShellItem>>>>,
+    ignore_next_folder_echo: Arc<Mutex<Option<AgileReference<IShellItem>>>>,
     pending_folder: Arc<Mutex<Option<AgileReference<IShellItem>>>>,
     rebar_hwnd: HWND,
     top_hwnd: HWND,
@@ -627,7 +627,7 @@ fn disable_controls_outside(parent: HWND, top: HWND) {
 struct DialogEvents {
     host_hwnd: usize,
     dlg_hwnd: Arc<AtomicUsize>,
-    ignore_next_folder: Arc<Mutex<Option<AgileReference<IShellItem>>>>,
+    ignore_next_folder_echo: Arc<Mutex<Option<AgileReference<IShellItem>>>>,
     pending_folder: Arc<Mutex<Option<AgileReference<IShellItem>>>>,
     on_folder_change: Box<dyn Fn(&IShellItem) + Send + Sync>,
 }
@@ -681,7 +681,7 @@ impl IFileDialogEvents_Impl for DialogEvents_Impl {
             let state = Box::into_raw(Box::new(SubclassState {
                 host_hwnd,
                 dialog: dialog.clone(),
-                ignore_next_folder: self.ignore_next_folder.clone(),
+                ignore_next_folder_echo: self.ignore_next_folder_echo.clone(),
                 pending_folder: self.pending_folder.clone(),
                 rebar_hwnd: HWND::default(),
                 top_hwnd: HWND::default(),
@@ -728,16 +728,17 @@ impl IFileDialogEvents_Impl for DialogEvents_Impl {
             // a different path (e.g. "C:\Windows") in the address bar before our pending `SetFolder("D:\Music")`
             // echo arrives. Comparing paths guarantees that a different folder is recognized as a
             // brand-new user navigation and NOT accidentally swallowed as an echo.
-            let ignored = self
-                .ignore_next_folder
+            let is_echo = self
+                .ignore_next_folder_echo
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .take()
                 .and_then(|expected| expected.resolve().ok())
                 .is_some_and(|expected| unsafe {
-                    expected.Compare(&folder, SICHINT_CANONICAL.0 as u32) == Ok(0)
+                    const ORDER_EQUAL: i32 = 0;
+                    expected.Compare(&folder, SICHINT_CANONICAL.0 as u32) == Ok(ORDER_EQUAL)
                 });
-            if !ignored {
+            if !is_echo {
                 // Send AddressBarNavigated message.
                 (self.on_folder_change)(&folder);
             }
@@ -988,7 +989,7 @@ unsafe extern "system" fn dlg_subclass_proc(
             // NOTE: `dlg_hwnd` was created on the `"address-bar-sta"` thread, so Windows always
             // invokes this `dlg_subclass_proc` on that exact same STA thread!
             //
-            // # Why `pending_folder` & `ignore_next_folder` exist
+            // # Why `pending_folder` & `ignore_next_folder_echo` exist
             //
             // `PostMessageW` can only carry raw integers (`WPARAM`/`LPARAM`), NOT COM pointers.
             // So the main thread drops the folder into `pending_folder` and rings `WM_APP_SET_FOLDER`
@@ -998,7 +999,7 @@ unsafe extern "system" fn dlg_subclass_proc(
             // Route A: Success (e.g., user double-clicked "D:\Music" in ShellBrowser)
             // │
             // ├── 1. [Main Thread] AddressBar::set_folder()
-            // │    ├──> Sets `ignore_next_folder = D:\Music` (anti-loop silencer)
+            // │    ├──> Sets `ignore_next_folder_echo = D:\Music` (anti-loop silencer)
             // │    ├──> Sets `pending_folder = D:\Music`     (cross-thread dropbox)
             // │    └──> Posts WM_APP_SET_FOLDER to `dlg_hwnd`
             // │
@@ -1007,7 +1008,7 @@ unsafe extern "system" fn dlg_subclass_proc(
             // │    └──> Safely calls `state.dialog.SetFolder(&folder)` on this STA thread
             // │
             // └── 3. [STA Thread] DialogEvents::OnFolderChange() fires automatically (echo!)
-            //      └──> Checks `ignore_next_folder` -> matches D:\Music -> `.take()` clears & swallows it!
+            //      └──> Checks `ignore_next_folder_echo` -> matches D:\Music -> `.take()` clears & swallows it!
             //           (Never sent back to Main Thread, preventing an infinite ping-pong loop)
             //
             // Route B: Failure (e.g., folder was deleted / inaccessible)
@@ -1016,7 +1017,7 @@ unsafe extern "system" fn dlg_subclass_proc(
             // │
             // └── 3. Emergency Cleanup:
             //      └──> `OnFolderChange` will NEVER fire for a failed jump!
-            //           We MUST clear `ignore_next_folder = None` right here, otherwise the token
+            //           We MUST clear `ignore_next_folder_echo = None` right here, otherwise the token
             //           lingers forever and falsely swallows the user's future navigation to D:\Music.
             // ```
             if let Some(state) = unsafe { (dw_ref_data as *mut SubclassState).as_mut() }
@@ -1029,7 +1030,7 @@ unsafe extern "system" fn dlg_subclass_proc(
                 && let Err(err) = unsafe { state.dialog.SetFolder(&folder) }
             {
                 *state
-                    .ignore_next_folder
+                    .ignore_next_folder_echo
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner) = None;
                 log::warn!("IFileDialog::SetFolder failed: {err:?}");
