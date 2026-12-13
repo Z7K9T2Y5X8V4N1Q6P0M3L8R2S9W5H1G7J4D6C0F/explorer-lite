@@ -161,7 +161,9 @@ impl AppController {
         }
     }
 
-    // TODO(docs)
+    /// Synchronizes `AddressBar` and `ShellBrowser` navigation events.
+    ///
+    /// See `docs/navigation-sync.md` for the full cross-thread sequence diagram and echo-suppression rules.
     fn drain_events(&mut self, hwnd: HWND) {
         let Some(queue) = self.events.clone() else {
             return;
@@ -183,7 +185,6 @@ impl AppController {
                     let Ok(item) = item.resolve() else {
                         continue;
                     };
-
                     // Swallow only the echo from our own `browse_to_item()` call; genuine
                     // ShellView navigations (even to the same folder via a shortcut) still run.
                     let is_echo = self
