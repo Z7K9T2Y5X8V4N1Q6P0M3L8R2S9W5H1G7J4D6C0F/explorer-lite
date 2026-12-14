@@ -3,3 +3,4 @@
 pub mod com;
 pub mod hook;
 pub mod iat;
+pub mod theme;

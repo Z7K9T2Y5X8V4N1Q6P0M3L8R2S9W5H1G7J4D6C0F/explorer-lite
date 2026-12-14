@@ -120,7 +120,7 @@ dependencies = [
 
 [[package]]
 name = "explorer-lite"
-version = "0.1.22"
+version = "0.2.0"
 dependencies = [
  "embed-manifest",
  "env_logger",

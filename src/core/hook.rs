@@ -1,6 +1,6 @@
 //! Process-level Detour hooks for enforcing classic Win32 appearance and menus.
 
-use crate::core::iat;
+use crate::core::{iat, theme};
 use core::slice;
 use retour::RawDetour;
 use std::ffi::c_void;
@@ -11,6 +11,7 @@ use windows::Win32::Foundation::{
     STATUS_ACCESS_DENIED, TRUE, WPARAM,
 };
 use windows::Win32::Graphics::Dwm::{DWMWA_TRANSITIONS_FORCEDISABLED, DwmSetWindowAttribute};
+use windows::Win32::Graphics::Gdi::HBRUSH;
 use windows::Win32::System::LibraryLoader::{
     GetModuleHandleW, GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
 };
@@ -53,12 +54,20 @@ type FnCoGetClassObject = unsafe extern "system" fn(
 type FnRtlGetVersion = unsafe extern "system" fn(*mut OSVERSIONINFOW) -> NTSTATUS;
 type FnMenuItemInfoW = unsafe extern "system" fn(HMENU, u32, BOOL, *const MENUITEMINFOW) -> BOOL;
 type FnGetSystemMetricsForDpi = unsafe extern "system" fn(index: i32, dpi: u32) -> i32;
+type FnGetSysColor = unsafe extern "system" fn(index: i32) -> u32;
+type FnGetSysColorBrush = unsafe extern "system" fn(index: i32) -> HBRUSH;
+type FnGetThemeSysColor = unsafe extern "system" fn(htheme: isize, color_id: i32) -> u32;
+type FnGetThemeSysColorBrush = unsafe extern "system" fn(htheme: isize, color_id: i32) -> HBRUSH;
 
 static HOOK_NT_OPEN_SECTION: OnceLock<RawDetour> = OnceLock::new();
 static HOOK_CO_CREATE_INSTANCE: OnceLock<RawDetour> = OnceLock::new();
 static HOOK_CO_GET_CLASS_OBJECT: OnceLock<RawDetour> = OnceLock::new();
 static HOOK_SET_MENU_ITEM_INFO: OnceLock<RawDetour> = OnceLock::new();
 static HOOK_INSERT_MENU_ITEM_INFO: OnceLock<RawDetour> = OnceLock::new();
+static HOOK_GET_SYS_COLOR: OnceLock<RawDetour> = OnceLock::new();
+static HOOK_GET_SYS_COLOR_BRUSH: OnceLock<RawDetour> = OnceLock::new();
+static HOOK_GET_THEME_SYS_COLOR: OnceLock<RawDetour> = OnceLock::new();
+static HOOK_GET_THEME_SYS_COLOR_BRUSH: OnceLock<RawDetour> = OnceLock::new();
 
 static ORIG_GET_SYSTEM_METRICS_FOR_DPI: OnceLock<FnGetSystemMetricsForDpi> = OnceLock::new();
 
@@ -78,13 +87,40 @@ impl Drop for HookGuard {
 
 impl HookGuard {
     /// Installs all platform hooks (`NtOpenSection`, `CoCreateInstance`, `CoGetClassObject`,
-    /// `SetMenuItemInfoW`, `InsertMenuItemW`, `GetSystemMetricsForDpi`, and DWM transitions).
+    /// `SetMenuItemInfoW`, `InsertMenuItemW`, `GetSysColor*`, `GetThemeSysColor*`,
+    /// `GetSystemMetricsForDpi`, and DWM transitions).
     pub fn install() -> Result<Self> {
+        theme::refresh_dark_mode_state();
+
         install_detour(
             w!("ntdll.dll"),
             s!("NtOpenSection"),
             hooked_nt_open_section as *const (),
             &HOOK_NT_OPEN_SECTION,
+        )?;
+        install_detour(
+            w!("user32.dll"),
+            s!("GetSysColor"),
+            hooked_get_sys_color as *const (),
+            &HOOK_GET_SYS_COLOR,
+        )?;
+        install_detour(
+            w!("user32.dll"),
+            s!("GetSysColorBrush"),
+            hooked_get_sys_color_brush as *const (),
+            &HOOK_GET_SYS_COLOR_BRUSH,
+        )?;
+        install_detour(
+            w!("uxtheme.dll"),
+            s!("GetThemeSysColor"),
+            hooked_get_theme_sys_color as *const (),
+            &HOOK_GET_THEME_SYS_COLOR,
+        )?;
+        install_detour(
+            w!("uxtheme.dll"),
+            s!("GetThemeSysColorBrush"),
+            hooked_get_theme_sys_color_brush as *const (),
+            &HOOK_GET_THEME_SYS_COLOR_BRUSH,
         )?;
         install_detour(
             w!("user32.dll"),
@@ -510,4 +546,64 @@ unsafe extern "system" fn hooked_get_system_metrics_for_dpi(index: i32, dpi: u32
     }
 
     0
+}
+
+unsafe extern "system" fn hooked_get_sys_color(index: i32) -> u32 {
+    if theme::is_dark_mode()
+        && let Some(color) = theme::dark_sys_color(index)
+    {
+        return color;
+    }
+
+    if let Some(detour) = HOOK_GET_SYS_COLOR.get() {
+        let original: FnGetSysColor = unsafe { std::mem::transmute(detour.trampoline()) };
+        return unsafe { original(index) };
+    }
+
+    0
+}
+
+unsafe extern "system" fn hooked_get_sys_color_brush(index: i32) -> HBRUSH {
+    if theme::is_dark_mode()
+        && let Some(brush) = theme::dark_sys_color_brush(index)
+    {
+        return brush;
+    }
+
+    if let Some(detour) = HOOK_GET_SYS_COLOR_BRUSH.get() {
+        let original: FnGetSysColorBrush = unsafe { std::mem::transmute(detour.trampoline()) };
+        return unsafe { original(index) };
+    }
+
+    HBRUSH::default()
+}
+
+unsafe extern "system" fn hooked_get_theme_sys_color(htheme: isize, color_id: i32) -> u32 {
+    if theme::is_dark_mode()
+        && let Some(color) = theme::dark_sys_color(color_id)
+    {
+        return color;
+    }
+
+    if let Some(detour) = HOOK_GET_THEME_SYS_COLOR.get() {
+        let original: FnGetThemeSysColor = unsafe { std::mem::transmute(detour.trampoline()) };
+        return unsafe { original(htheme, color_id) };
+    }
+
+    0
+}
+
+unsafe extern "system" fn hooked_get_theme_sys_color_brush(htheme: isize, color_id: i32) -> HBRUSH {
+    if theme::is_dark_mode()
+        && let Some(brush) = theme::dark_sys_color_brush(color_id)
+    {
+        return brush;
+    }
+
+    if let Some(detour) = HOOK_GET_THEME_SYS_COLOR_BRUSH.get() {
+        let original: FnGetThemeSysColorBrush = unsafe { std::mem::transmute(detour.trampoline()) };
+        return unsafe { original(htheme, color_id) };
+    }
+
+    HBRUSH::default()
 }

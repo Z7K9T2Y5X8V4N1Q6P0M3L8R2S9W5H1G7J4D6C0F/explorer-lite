@@ -1,17 +1,23 @@
 //! Win32 window management and safe message routing.
 
+use crate::core::theme;
 use crate::ui::dpi::{BASE_DPI, system_dpi, window_dpi};
-use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
-use windows::Win32::Graphics::Gdi::{COLOR_WINDOW, HBRUSH};
+use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, RECT, TRUE, WPARAM};
+use windows::Win32::Graphics::Gdi::{
+    COLOR_WINDOW, FillRect, HBRUSH, HDC, RDW_ALLCHILDREN, RDW_ERASE, RDW_FRAME, RDW_INVALIDATE,
+    RDW_UPDATENOW, RedrawWindow,
+};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
     CREATESTRUCTW, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, CreateWindowExW, DefWindowProcW,
-    DestroyWindow, DispatchMessageW, GWLP_USERDATA, GetMessageW, GetWindowLongPtrW, HCURSOR, HICON,
-    IsWindow, MINMAXINFO, MSG, PostQuitMessage, RegisterClassExW, SetWindowLongPtrW,
-    TranslateMessage, WM_APP, WM_CLOSE, WM_CREATE, WM_DESTROY, WM_GETMINMAXINFO, WM_NCDESTROY,
-    WM_SIZE, WNDCLASSEXW, WS_CLIPCHILDREN, WS_EX_APPWINDOW, WS_EX_WINDOWEDGE, WS_OVERLAPPEDWINDOW,
+    DestroyWindow, DispatchMessageW, EnumChildWindows, GWLP_USERDATA, GetClientRect, GetMessageW,
+    GetWindowLongPtrW, HCURSOR, HICON, IsWindow, MINMAXINFO, MSG, PostQuitMessage,
+    RegisterClassExW, SendMessageW, SetWindowLongPtrW, TranslateMessage, WM_APP, WM_CLOSE,
+    WM_CREATE, WM_DESTROY, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_NCDESTROY, WM_SETTINGCHANGE,
+    WM_SIZE, WM_SYSCOLORCHANGE, WNDCLASSEXW, WS_CLIPCHILDREN, WS_EX_APPWINDOW, WS_EX_WINDOWEDGE,
+    WS_OVERLAPPEDWINDOW,
 };
-use windows::core::{PCWSTR, Result, w};
+use windows::core::{BOOL, PCWSTR, Result, w};
 
 const WINDOW_CLASS_NAME: PCWSTR = w!("ExplorerLiteWClass");
 const DEFAULT_WINDOW_TITLE: PCWSTR = w!("Explorer Lite");
@@ -178,6 +184,28 @@ impl<H: WindowHandler + 'static> MainWindow<H> {
         let handler_ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut H };
         if let Some(handler) = unsafe { handler_ptr.as_mut() } {
             match msg {
+                WM_ERASEBKGND => {
+                    if wparam.0 != 0
+                        && theme::is_dark_mode()
+                        && let Some(brush) = theme::dark_sys_color_brush(COLOR_WINDOW.0)
+                    {
+                        let mut rect = RECT::default();
+                        if unsafe { GetClientRect(hwnd, &raw mut rect) }.is_ok() {
+                            let hdc = HDC(wparam.0 as *mut _);
+                            unsafe { FillRect(hdc, &raw const rect, brush) };
+                            // "An application should return nonzero if it erases the background; otherwise, it should return zero."
+                            // Returning nonzero (1) informs the system that the background has been handled,
+                            // preventing Windows from repainting the area with its default white brush.
+                            // REF: https://learn.microsoft.com/en-us/windows/win32/winmsg/wm-erasebkgnd#return-value
+                            return LRESULT(1);
+                        }
+                    }
+                }
+                WM_SETTINGCHANGE => {
+                    if is_immersive_color_set_change(lparam) && theme::refresh_dark_mode_state() {
+                        refresh_window_theme(hwnd);
+                    }
+                }
                 WM_SIZE => {
                     let width = (lparam.0 as i16) as i32;
                     let height = (lparam.0 >> 16) as i16 as i32;
@@ -218,5 +246,32 @@ impl<H: WindowHandler> Drop for MainWindow<H> {
                 let _ = DestroyWindow(self.hwnd);
             }
         }
+    }
+}
+
+fn is_immersive_color_set_change(lparam: LPARAM) -> bool {
+    if lparam.0 == 0 {
+        return false;
+    }
+    let name = PCWSTR(lparam.0 as *const u16);
+
+    unsafe { name.as_wide() == w!("ImmersiveColorSet").as_wide() }
+}
+
+fn refresh_window_theme(hwnd: HWND) {
+    unsafe extern "system" fn notify_child(child: HWND, _lparam: LPARAM) -> BOOL {
+        let _ = unsafe { SendMessageW(child, WM_SYSCOLORCHANGE, Some(WPARAM(0)), Some(LPARAM(0))) };
+
+        TRUE
+    }
+
+    unsafe {
+        let _ = EnumChildWindows(Some(hwnd), Some(notify_child), LPARAM(0));
+        let _ = RedrawWindow(
+            Some(hwnd),
+            None,
+            None,
+            RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_UPDATENOW | RDW_FRAME,
+        );
     }
 }
