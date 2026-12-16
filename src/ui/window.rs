@@ -134,16 +134,23 @@ impl<H: WindowHandler + 'static> MainWindow<H> {
     /// Runs the standard Win32 message loop until `WM_QUIT` is received.
     pub fn run_message_loop(&self) -> Result<i32> {
         let mut msg = MSG::default();
-        unsafe {
-            while GetMessageW(&raw mut msg, None, 0, 0).as_bool() {
-                // Let the active shell view consume navigation/editing accelerators (e.g., Ctrl+C, F5, Delete)
-                // before normal character translation and dispatching to the focused window.
-                if !self.handler.translate_accelerator(self.hwnd, &msg) {
-                    let _ = TranslateMessage(&raw const msg);
-                    DispatchMessageW(&raw const msg);
+
+        loop {
+            let ret = unsafe { GetMessageW(&raw mut msg, None, 0, 0).0 };
+            match ret {
+                0 => break,
+                -1 => return Err(windows::core::Error::from_thread()),
+                _ => {
+                    // Let the active shell view consume navigation/editing accelerators (e.g., Ctrl+C, F5, Delete)
+                    // before normal character translation and dispatching to the focused window.
+                    if !self.handler.translate_accelerator(self.hwnd, &msg) {
+                        let _ = unsafe { TranslateMessage(&raw const msg) };
+                        unsafe { DispatchMessageW(&raw const msg) };
+                    }
                 }
             }
         }
+
         Ok(msg.wParam.0 as i32)
     }
 

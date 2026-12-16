@@ -14,10 +14,12 @@ use windows::Win32::Graphics::Dwm::{DWMWA_TRANSITIONS_FORCEDISABLED, DwmSetWindo
 use windows::Win32::Graphics::Gdi::{
     BDR_RAISEDINNER, BDR_RAISEDOUTER, BDR_SUNKENINNER, BDR_SUNKENOUTER, BF_ADJUST, BF_BOTTOM,
     BF_DIAGONAL, BF_FLAT, BF_LEFT, BF_MIDDLE, BF_MONO, BF_RECT, BF_RIGHT, BF_SOFT, BF_TOP,
-    COLOR_3DDKSHADOW, COLOR_3DLIGHT, COLOR_BTNFACE, COLOR_BTNHIGHLIGHT, COLOR_BTNSHADOW,
-    COLOR_WINDOWFRAME, DFC_BUTTON, DFC_TYPE, DFCS_ADJUSTRECT, DFCS_BUTTONPUSH, DFCS_CHECKED,
-    DFCS_FLAT, DFCS_HOT, DFCS_MONO, DFCS_PUSHED, DFCS_STATE, DRAW_EDGE_FLAGS, DRAWEDGE_FLAGS,
-    FillRect, HBRUSH, HDC,
+    BS_PATTERN, COLOR_3DDKSHADOW, COLOR_3DLIGHT, COLOR_BTNFACE, COLOR_BTNHIGHLIGHT,
+    COLOR_BTNSHADOW, COLOR_BTNTEXT, COLOR_GRAYTEXT, COLOR_SCROLLBAR, COLOR_WINDOWFRAME, DFC_BUTTON,
+    DFC_SCROLL, DFC_TYPE, DFCS_ADJUSTRECT, DFCS_BUTTONPUSH, DFCS_CHECKED, DFCS_FLAT, DFCS_HOT,
+    DFCS_INACTIVE, DFCS_MONO, DFCS_PUSHED, DFCS_SCROLLCOMBOBOX, DFCS_SCROLLDOWN, DFCS_SCROLLLEFT,
+    DFCS_SCROLLRIGHT, DFCS_SCROLLSIZEGRIP, DFCS_SCROLLSIZEGRIPRIGHT, DFCS_SCROLLUP, DFCS_STATE,
+    DRAW_EDGE_FLAGS, DRAWEDGE_FLAGS, FillRect, GetObjectW, HBRUSH, HDC, LOGBRUSH,
 };
 use windows::Win32::System::LibraryLoader::{
     GetModuleHandleW, GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
@@ -77,6 +79,7 @@ type FnDrawFrameControl = unsafe extern "system" fn(
     u_type: DFC_TYPE,
     u_state: DFCS_STATE,
 ) -> BOOL;
+type FnFillRect = unsafe extern "system" fn(hdc: HDC, lprc: *const RECT, hbr: HBRUSH) -> i32;
 
 static HOOK_NT_OPEN_SECTION: OnceLock<RawDetour> = OnceLock::new();
 static HOOK_CO_CREATE_INSTANCE: OnceLock<RawDetour> = OnceLock::new();
@@ -89,6 +92,7 @@ static HOOK_GET_THEME_SYS_COLOR: OnceLock<RawDetour> = OnceLock::new();
 static HOOK_GET_THEME_SYS_COLOR_BRUSH: OnceLock<RawDetour> = OnceLock::new();
 static HOOK_DRAW_EDGE: OnceLock<RawDetour> = OnceLock::new();
 static HOOK_DRAW_FRAME_CONTROL: OnceLock<RawDetour> = OnceLock::new();
+static HOOK_FILL_RECT: OnceLock<RawDetour> = OnceLock::new();
 
 static ORIG_GET_SYSTEM_METRICS_FOR_DPI: OnceLock<FnGetSystemMetricsForDpi> = OnceLock::new();
 
@@ -154,6 +158,12 @@ impl HookGuard {
             s!("DrawFrameControl"),
             hooked_draw_frame_control as *const (),
             &HOOK_DRAW_FRAME_CONTROL,
+        )?;
+        install_detour(
+            w!("user32.dll"),
+            s!("FillRect"),
+            hooked_fill_rect as *const (),
+            &HOOK_FILL_RECT,
         )?;
         install_detour(
             w!("user32.dll"),
@@ -691,25 +701,25 @@ unsafe extern "system" fn hooked_draw_edge(
     FALSE
 }
 
-/// Intercepts `user32!DrawFrameControl` during dark mode to manually render push buttons with our dark palette.
+/// Intercepts `user32!DrawFrameControl` during dark mode to manually render push buttons and
+/// scrollbar controls (`DFC_BUTTON` / `DFC_SCROLL`) with our dark palette.
 ///
 /// # Why hook this?
-/// Unlike raw border calls, Windows uses `DrawFrameControl` to paint complete native push buttons
-/// (e.g., dialog OK/Cancel buttons, `DirectUIHWND` command bar buttons). Native rendering hardcodes
+/// Windows uses `DrawFrameControl` to paint complete native push buttons (e.g., dialog OK/Cancel buttons,
+/// `DirectUIHWND` command bar buttons) and scrollbar arrow/grip controls. Native rendering hardcodes
 /// light-gray button faces and white highlight bevels.
 ///
 /// # Parameters Breakdown
-/// - `u_type`: High-level control category (`DFC_BUTTON`, `DFC_SCROLL`, etc.). We only intercept `DFC_BUTTON`.
-/// - `u_state`: Bitmask packing both sub-types and visual modifiers into distinct bit ranges:
-///   ├── Sub-type bits (low range):  `DFCS_BUTTONPUSH` (standard push button vs. checkbox/radio).
-///   ├── State bits (mid range):     `DFCS_PUSHED` / `DFCS_CHECKED` (sunken state), `DFCS_HOT` (hover).
-///   └── Style bits (high range):    `DFCS_FLAT` (flat card), `DFCS_MONO` (monochrome outline).
+/// - `u_type`: High-level control category (`DFC_BUTTON`, `DFC_SCROLL`, etc.). We intercept `DFC_BUTTON` and `DFC_SCROLL`.
+/// - `u_state`: Single integer combining which part to draw with its current state/style:
+///   ├── Control part (low bits): `DFCS_BUTTONPUSH`, `DFCS_SCROLLUP/DOWN/LEFT/RIGHT`...
+///   ├── States (high bits):      `DFCS_PUSHED` / `DFCS_CHECKED` (sunken), `DFCS_HOT` (hover).
+///   └── Styles (high bits):      `DFCS_FLAT` (flat card), `DFCS_MONO` (monochrome outline).
 ///
 /// # Mechanics
-/// - Filters exclusively for push buttons (`DFC_BUTTON` + `DFCS_BUTTONPUSH`), passing all other controls to native.
-/// - Determines 3D relief: sunken when pressed/checked, raised when unpressed.
-/// - Delegates border drawing to `draw_dark_edge`, then manually paints the button body with interactive feedback:
-///   slightly brighter gray (`COLOR_3DLIGHT`) on hover (`DFCS_HOT`), or default pure dark (`COLOR_BTNFACE`).
+/// - Routes `DFC_BUTTON` (`DFCS_BUTTONPUSH`) to `draw_dark_button_face` and `DFC_SCROLL` to `draw_dark_scroll_control`,
+///   passing all other controls to native.
+/// - `DFCS_ADJUSTRECT`: Same as `BF_ADJUST` in `hooked_draw_edge` (writes back the border-shrunken inner rect).
 unsafe extern "system" fn hooked_draw_frame_control(
     hdc: HDC,
     lprc: *mut RECT,
@@ -718,55 +728,27 @@ unsafe extern "system" fn hooked_draw_frame_control(
 ) -> BOOL {
     if theme::is_dark_mode()
         && !hdc.is_invalid()
-        && u_type == DFC_BUTTON
-        && (u_state & DFCS_BUTTONPUSH).0 != 0
         && let Some(rect_ref) = unsafe { lprc.as_mut() }
     {
-        let mut rc = *rect_ref;
-        let pressed = (u_state & (DFCS_PUSHED | DFCS_CHECKED)).0 != 0;
+        if u_type == DFC_BUTTON && (u_state & DFCS_BUTTONPUSH).0 != 0 {
+            let mut rc = *rect_ref;
+            draw_dark_button_face(hdc, &mut rc, u_state);
+            if (u_state & DFCS_ADJUSTRECT).0 != 0 {
+                *rect_ref = rc;
+            }
 
-        let edge = if pressed {
-            BDR_SUNKENOUTER | BDR_SUNKENINNER
-        } else {
-            BDR_RAISEDOUTER | BDR_RAISEDINNER
-        };
-
-        // Default baseline for native push buttons
-        //
-        // 1. `BF_RECT`: A convenience macro for `(BF_LEFT | BF_TOP | BF_RIGHT | BF_BOTTOM)`.
-        //    Grants drawing permission for all four borders; omitting this would skip all 4 border
-        //    checks in `draw_pass`, rendering the button completely frameless.
-        // 2. `BF_SOFT`: The standard low-contrast attribute used by the vast majority of classic buttons.
-        //    Replaces harsh 100% white highlights with subtle tones to ensure an elegant 1px-thin feel under dark mode.
-        //
-        // If the caller explicitly requests flat (`DFCS_FLAT`) or monochrome (`DFCS_MONO`), those branches
-        // take priority inside `draw_dark_edge`, rendering the baseline `BF_SOFT` harmlessly ignored.
-        let mut flags = BF_RECT | BF_SOFT;
-        if (u_state & DFCS_FLAT).0 != 0 {
-            flags |= BF_FLAT;
-        }
-        if (u_state & DFCS_MONO).0 != 0 {
-            flags |= BF_MONO;
-        }
-        draw_dark_edge(hdc, &mut rc, edge, flags);
-
-        let fill_color = if !pressed && (u_state & DFCS_HOT).0 != 0 {
-            COLOR_3DLIGHT.0
-        } else {
-            COLOR_BTNFACE.0
-        };
-        if rc.left < rc.right
-            && rc.top < rc.bottom
-            && let Some(brush) = theme::dark_sys_color_brush(fill_color)
-        {
-            unsafe { FillRect(hdc, &raw const rc, brush) };
+            return TRUE;
         }
 
-        // Same as `BF_ADJUST` in `hooked_draw_edge`: return the 2px-shrunken core rect to the caller.
-        if (u_state & DFCS_ADJUSTRECT).0 != 0 {
-            *rect_ref = rc;
+        if u_type == DFC_SCROLL {
+            let mut rc = *rect_ref;
+            draw_dark_scroll_control(hdc, &mut rc, u_state);
+            if (u_state & DFCS_ADJUSTRECT).0 != 0 {
+                *rect_ref = rc;
+            }
+
+            return TRUE;
         }
-        return TRUE;
     }
 
     if let Some(detour) = HOOK_DRAW_FRAME_CONTROL.get() {
@@ -779,8 +761,6 @@ unsafe extern "system" fn hooked_draw_frame_control(
 
 /// Custom dark-mode drawing engine for classic Win32 borders (`DrawEdge`).
 /// Paints 1px pixel strips using the Classic Dark palette to avoid glaring white lines.
-///
-/// REF: <https://github.com/reactos/reactos/blob/master/win32ss/user/user32/windows/draw.c>
 ///
 /// # Architecture of `flags` (Border Options)
 /// ```text
@@ -957,4 +937,252 @@ fn draw_dark_edge(hdc: HDC, rc: &mut RECT, edge: DRAWEDGE_FLAGS, flags: DRAW_EDG
     {
         unsafe { FillRect(hdc, &raw const *rc, brush) };
     }
+}
+
+/// Draws a dark-mode 3D button base (border + background fill).
+///
+/// - Border: sunken if pressed/checked, raised otherwise (via `draw_dark_edge`).
+/// - Body: slightly brighter gray (`COLOR_3DLIGHT`) on hover (`DFCS_HOT` while unpressed),
+///   or default pure dark (`COLOR_BTNFACE`).
+fn draw_dark_button_face(hdc: HDC, rc: &mut RECT, u_state: DFCS_STATE) {
+    let pressed: bool = (u_state & (DFCS_PUSHED | DFCS_CHECKED)).0 != 0;
+    let edge = if pressed {
+        BDR_SUNKENOUTER | BDR_SUNKENINNER
+    } else {
+        BDR_RAISEDOUTER | BDR_RAISEDINNER
+    };
+
+    // Default to a full 4-sided frame (`BF_RECT`) with subtle 1px-feel highlights (`BF_SOFT`).
+    // If `DFCS_FLAT` or `DFCS_MONO` is set in the `if` checks below, `draw_dark_edge` handles
+    // those modes first and simply ignores `BF_SOFT`.
+    let mut flags = BF_RECT | BF_SOFT;
+    if (u_state & DFCS_FLAT).0 != 0 {
+        flags |= BF_FLAT;
+    }
+    if (u_state & DFCS_MONO).0 != 0 {
+        flags |= BF_MONO;
+    }
+    draw_dark_edge(hdc, rc, edge, flags);
+
+    let fill_color = if !pressed && (u_state & DFCS_HOT).0 != 0 {
+        COLOR_3DLIGHT.0
+    } else {
+        COLOR_BTNFACE.0
+    };
+    if rc.left < rc.right
+        && rc.top < rc.bottom
+        && let Some(brush) = theme::dark_sys_color_brush(fill_color)
+    {
+        unsafe { FillRect(hdc, &raw const *rc, brush) };
+    }
+}
+
+/// Paints a classic Win32 `DFC_SCROLL` control (scrollbar arrow button or size grip) in dark mode.
+fn draw_dark_scroll_control(hdc: HDC, rc: &mut RECT, u_state: DFCS_STATE) {
+    // Figure out which scrollbar part to draw (up/down/left/right arrow, or corner size grip)
+    // by keeping only the right-most 5 bits (`0x1F`, binary `...0001_1111`).
+    //
+    // # Why `0x1F` (31) instead of 16?
+    // With `&`, a `1` bit keeps the original value and a `0` bit wipes it out.
+    // To keep all right-most bits intact without accidentally erasing anything in the middle,
+    // the mask must be a solid block of `1`s:
+    //   - `1111`  (0x0F, max 15) -> TOO SMALL! Chops off `DFCS_SCROLLSIZEGRIPRIGHT` (16 / 0x10).
+    //   - `11111` (0x1F, max 31) -> Smallest mask that fits 0..=16 while wiping out all high bits.
+    //
+    // # What's inside `u_state`?
+    // ├── Low bits (0..=16, KEPT):
+    // │     0 = UP, 1 = DOWN, 2 = LEFT, 3 = RIGHT, 5 = COMBOBOX, 8 = SIZEGRIP, 16 = SIZEGRIPRIGHT.
+    // └── High bits (>= 256 / 0x0100, WIPED TO 0):
+    //       `DFCS_INACTIVE` (256), `DFCS_PUSHED` (512), `DFCS_HOT` (4096), `DFCS_FLAT` (16384)...
+    let subtype = DFCS_STATE(u_state.0 & 0x1F);
+    // Corner size grip (the little diagonal resize box where vertical & horizontal scrollbars meet):
+    // Too lazy to hand-draw the classic 3 diagonal grip lines — just fill it solid dark to keep it
+    // clean, returning early so it doesn't get mistakenly painted as a 3D arrow button below.
+    if subtype == DFCS_SCROLLSIZEGRIP || subtype == DFCS_SCROLLSIZEGRIPRIGHT {
+        if rc.left < rc.right
+            && rc.top < rc.bottom
+            && let Some(brush) = theme::dark_sys_color_brush(COLOR_BTNFACE.0)
+        {
+            unsafe { FillRect(hdc, &raw const *rc, brush) };
+        }
+        return;
+    }
+
+    // Both corner size grips were already handled and returned above.
+    // Anything reaching here is a clickable arrow button (UP / DOWN / LEFT / RIGHT / COMBOBOX);
+    // paint its 3D button base first.
+    draw_dark_button_face(hdc, rc, u_state);
+
+    // Skip drawing the arrow if the remaining interior is too tiny (<= 2px) to fit even the smallest triangle.
+    let w = rc.right - rc.left;
+    let h = rc.bottom - rc.top;
+    if w <= 2 || h <= 2 {
+        return;
+    }
+
+    let arrow_color = if (u_state & DFCS_INACTIVE).0 != 0 {
+        COLOR_GRAYTEXT.0
+    } else {
+        COLOR_BTNTEXT.0
+    };
+    let Some(arrow_brush) = theme::dark_sys_color_brush(arrow_color) else {
+        return;
+    };
+
+    // When pressed, shift the arrow 1px down-right (`offset = 1`, `true as i32 == 1`)
+    // to produce the classic 3D depressed visual feedback.
+    let pressed = (u_state & (DFCS_PUSHED | DFCS_CHECKED)).0 != 0;
+    let offset = pressed as i32;
+    // `arrow_span`: Uses the shortest side of the box to calculate a size that the triangle
+    // is 100% guaranteed to fit in (with matching width/height proportion).
+    let arrow_span = (w.min(h) / 4).max(2);
+    // Target bullseye (cx, cy): the center point of the button interior
+    // (+1px press offset shifts the whole point down-right when clicked):
+    //
+    //   ┌───────────┐
+    //   │           │
+    //   │     + <───┼── (cx, cy) is on +
+    //   │           │
+    //   └───────────┘
+    let cx = rc.left + w / 2 + offset;
+    let cy = rc.top + h / 2 + offset;
+
+    let fill_strip = |left: i32, top: i32, right: i32, bottom: i32| {
+        let strip = RECT {
+            left,
+            top,
+            right,
+            bottom,
+        };
+        unsafe { FillRect(hdc, &raw const strip, arrow_brush) };
+    };
+
+    if subtype == DFCS_SCROLLUP {
+        // Back up by half of the triangle's size (`arrow_span / 2`) from center `+` (`cy`)
+        // to locate the exact top tip where we start drawing:
+        //
+        //   ┌── Button rect (w x h) ────────┐
+        //   │                               │
+        //   │       ┌─ Inner box ─┐         │
+        //   │       │      ▲ <────┼─────────┼── top_y (top tip of inner box)
+        //   │       │      │      │         │
+        //   │       │      + <────┼─────────┼── cy (center bullseye)
+        //   │       │             │         │
+        //   │       └─────────────┘         │
+        //   │                               │
+        //   └───────────────────────────────┘
+        let top_y = cy - arrow_span / 2;
+        // Paint row-by-row like stacked building blocks:
+        // Every new row steps 1px down (bottom - top = 1) and stretches 1px outward to both sides:
+        //
+        //          (left: cx - row) ◄───[cx]───► (right: cx + row + 1)
+        //                                │
+        //   ┌─ Inner box ────────────────┼──────────────────────────────┐
+        //   │                (cx-0) ◄── [■] ──► (cx+1)                  │ <── row 0: 1px wide tip
+        //   │          (cx-1) ◄────── [■ ■ ■] ──────► (cx+2)            │ <── row 1: 3px wide (stretched 1px both sides)
+        //   │    (cx-2) ◄────────── [■ ■ ■ ■ ■] ──────────► (cx+3)      │ <── row 2: 5px wide base (stretched 2px both sides)
+        //   └───────────────────────────────────────────────────────────┘
+        //
+        // NOTE: each row's height is always 1px: top is `top_y + row`, bottom is `top_y + row + 1`.
+        for row in 0..arrow_span {
+            fill_strip(cx - row, top_y + row, cx + row + 1, top_y + row + 1);
+        }
+    } else if subtype == DFCS_SCROLLDOWN || subtype == DFCS_SCROLLCOMBOBOX {
+        let top_y = cy - arrow_span / 2;
+        // Paint in reverse (down arrow ▼):
+        // Each new row steps 1px down while shrinking inward from both sides:
+        //
+        //         (left: cx - span) ───►[cx]◄─── (right: cx + span + 1)
+        //                                │
+        //   ┌─ Inner box ────────────────┼──────────────────────────────┐
+        //   │    (cx-2) ──────────► [■ ■ ■ ■ ■] ◄────────── (cx+3)      │ <── row 0: 5px wide base (span = 2)
+        //   │          (cx-1) ──────► [■ ■ ■] ◄────── (cx+2)            │ <── row 1: 3px wide strip(span = 1)
+        //   │               (cx-0) ───► [■] ◄─── (cx+1)                 │ <── row 2: 1px wide tip  (span = 0)
+        //   └───────────────────────────────────────────────────────────┘
+        for row in 0..arrow_span {
+            // Because indexing starts at 0, the open range (0..arrow_span) finishes counting at `arrow_span - 1`.
+            // Without the `- 1`, we would count one extra index beyond the bounds.
+            //
+            // We take this maximum end-index (`arrow_span - 1`) and subtract `row` as it increments,
+            // countdown-shrinking `span` (2 -> 1 -> 0) so the triangle renders wide-to-narrow (down arrow ▼).
+            let span = arrow_span - 1 - row;
+            fill_strip(cx - span, top_y + row, cx + span + 1, top_y + row + 1);
+        }
+    } else if subtype == DFCS_SCROLLLEFT {
+        // Paint column-by-column (left arrow ◀):
+        // Each new column steps 1px right (right - left = 1 fixed) and widens vertically:
+        //
+        //          (top: cy - col) ◄───[cy]───► (bottom: cy + col + 1)
+        //                                │
+        //   ┌─ Inner box ────────────────┼──────────────────────────────┐
+        //   │                      .     .   [■]                        │ <── (cy-2)
+        //   │                      .    [■]  [■]                        │ <── (cy-1)
+        //   │  left_x ───────────►[■]   [■]  [■]                        │ <── (cy-0)
+        //   │                      .    [■]  [■]                        │ <── (cy+1)
+        //   │                      .     .   [■]                        │ <── (cy+2)
+        //   └──────────────────────┼─────┼────┼─────────────────────────┘
+        //                          ▲     ▲    ▲
+        //                          │     │    └── col 2: 5px tall base (left: left_x+2, top: cy-2..bottom: cy+3)
+        //                          │     └─────── col 1: 3px tall strip(left: left_x+1, top: cy-1..bottom: cy+2)
+        //                          └───────────── col 0: 1px tall tip  (left: left_x+0, top: cy-0..bottom: cy+1)
+        let left_x = cx - arrow_span / 2;
+        for col in 0..arrow_span {
+            fill_strip(left_x + col, cy - col, left_x + col + 1, cy + col + 1);
+        }
+    } else if subtype == DFCS_SCROLLRIGHT {
+        // Paint column-by-column in reverse (right arrow ▶):
+        // Each new column steps 1px right (fixed width) while shrinking vertically to the right tip:
+        //
+        //          (top: cy - span) ───►[cy]◄─── (bottom: cy + span + 1)
+        //                                 │
+        //   ┌─ Inner box ─────────────────┼─────────────────────────────┐
+        //   │                     [■]     .     .                       │ <── (cy-2)
+        //   │                     [■]    [■]    .                       │ <── (cy-1)
+        //   │  left_x ──────────► [■]    [■]   [■]                      │ <── (cy-0)
+        //   │                     [■]    [■]    .                       │ <── (cy+1)
+        //   │                     [■]     .     .                       │ <── (cy+2)
+        //   └──────────────────────┼──────┼─────┼───────────────────────┘
+        //                          ▲      ▲     ▲
+        //                          │      │     └── col 2: 1px tall tip  (span = 0)
+        //                          │      └──────── col 1: 3px tall strip(span = 1)
+        //                          └─────────────── col 0: 5px tall base (span = 2)
+        let left_x = cx - arrow_span / 2;
+        for col in 0..arrow_span {
+            // Same countdown-shrinking logic as `DFCS_SCROLLDOWN` above.
+            let span = arrow_span - 1 - col;
+            fill_strip(left_x + col, cy - span, left_x + col + 1, cy + span + 1);
+        }
+    }
+}
+
+/// Intercepts `user32!FillRect` during dark mode to replace `user32`'s internal
+/// `BS_PATTERN` dithered scrollbar-track brush (`gpsi->hbrGray`) with our dark `COLOR_SCROLLBAR` brush.
+unsafe extern "system" fn hooked_fill_rect(hdc: HDC, lprc: *const RECT, hbr: HBRUSH) -> i32 {
+    let brush = if theme::is_dark_mode() && !hbr.is_invalid() {
+        let mut lb = LOGBRUSH::default();
+        let got = unsafe {
+            GetObjectW(
+                hbr.into(),
+                std::mem::size_of::<LOGBRUSH>() as i32,
+                Some((&raw mut lb).cast()),
+            )
+        };
+        if got > 0
+            && lb.lbStyle == BS_PATTERN
+            && let Some(dark_scroll) = theme::dark_sys_color_brush(COLOR_SCROLLBAR.0)
+        {
+            dark_scroll
+        } else {
+            hbr
+        }
+    } else {
+        hbr
+    };
+
+    if let Some(detour) = HOOK_FILL_RECT.get() {
+        let original: FnFillRect = unsafe { std::mem::transmute(detour.trampoline()) };
+        return unsafe { original(hdc, lprc, brush) };
+    }
+
+    0
 }

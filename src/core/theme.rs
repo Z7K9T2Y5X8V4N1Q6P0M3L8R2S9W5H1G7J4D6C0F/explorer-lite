@@ -21,7 +21,7 @@ const fn rgb(r: u8, g: u8, b: u8) -> u32 {
 
 /// Classic Dark palette indexed by Win32 `COLOR_*` (`0..=30`), using layered OLED pure black (`#000000`).
 const DARK_PALETTE: [u32; SYS_COLOR_COUNT] = [
-    rgb(0x0C, 0x0C, 0x0C), // 0: COLOR_SCROLLBAR
+    rgb(0x1A, 0x1A, 0x1A), // 0: COLOR_SCROLLBAR
     rgb(0x00, 0x00, 0x00), // 1: COLOR_BACKGROUND
     rgb(0x0C, 0x0C, 0x0C), // 2: COLOR_ACTIVECAPTION
     rgb(0x00, 0x00, 0x00), // 3: COLOR_INACTIVECAPTION
