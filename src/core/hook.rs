@@ -7,11 +7,18 @@ use std::ffi::c_void;
 use std::sync::OnceLock;
 use windows::Wdk::Foundation::OBJECT_ATTRIBUTES;
 use windows::Win32::Foundation::{
-    CLASS_E_CLASSNOTAVAILABLE, E_FAIL, FALSE, HANDLE, HMODULE, LPARAM, LRESULT, NTSTATUS,
+    CLASS_E_CLASSNOTAVAILABLE, E_FAIL, FALSE, HANDLE, HMODULE, LPARAM, LRESULT, NTSTATUS, RECT,
     STATUS_ACCESS_DENIED, TRUE, WPARAM,
 };
 use windows::Win32::Graphics::Dwm::{DWMWA_TRANSITIONS_FORCEDISABLED, DwmSetWindowAttribute};
-use windows::Win32::Graphics::Gdi::HBRUSH;
+use windows::Win32::Graphics::Gdi::{
+    BDR_RAISEDINNER, BDR_RAISEDOUTER, BDR_SUNKENINNER, BDR_SUNKENOUTER, BF_ADJUST, BF_BOTTOM,
+    BF_DIAGONAL, BF_FLAT, BF_LEFT, BF_MIDDLE, BF_MONO, BF_RECT, BF_RIGHT, BF_SOFT, BF_TOP,
+    COLOR_3DDKSHADOW, COLOR_3DLIGHT, COLOR_BTNFACE, COLOR_BTNHIGHLIGHT, COLOR_BTNSHADOW,
+    COLOR_WINDOWFRAME, DFC_BUTTON, DFC_TYPE, DFCS_ADJUSTRECT, DFCS_BUTTONPUSH, DFCS_CHECKED,
+    DFCS_FLAT, DFCS_HOT, DFCS_MONO, DFCS_PUSHED, DFCS_STATE, DRAW_EDGE_FLAGS, DRAWEDGE_FLAGS,
+    FillRect, HBRUSH, HDC,
+};
 use windows::Win32::System::LibraryLoader::{
     GetModuleHandleW, GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
 };
@@ -58,6 +65,18 @@ type FnGetSysColor = unsafe extern "system" fn(index: i32) -> u32;
 type FnGetSysColorBrush = unsafe extern "system" fn(index: i32) -> HBRUSH;
 type FnGetThemeSysColor = unsafe extern "system" fn(htheme: isize, color_id: i32) -> u32;
 type FnGetThemeSysColorBrush = unsafe extern "system" fn(htheme: isize, color_id: i32) -> HBRUSH;
+type FnDrawEdge = unsafe extern "system" fn(
+    hdc: HDC,
+    qrc: *mut RECT,
+    edge: DRAWEDGE_FLAGS,
+    grf_flags: DRAW_EDGE_FLAGS,
+) -> BOOL;
+type FnDrawFrameControl = unsafe extern "system" fn(
+    hdc: HDC,
+    lprc: *mut RECT,
+    u_type: DFC_TYPE,
+    u_state: DFCS_STATE,
+) -> BOOL;
 
 static HOOK_NT_OPEN_SECTION: OnceLock<RawDetour> = OnceLock::new();
 static HOOK_CO_CREATE_INSTANCE: OnceLock<RawDetour> = OnceLock::new();
@@ -68,6 +87,8 @@ static HOOK_GET_SYS_COLOR: OnceLock<RawDetour> = OnceLock::new();
 static HOOK_GET_SYS_COLOR_BRUSH: OnceLock<RawDetour> = OnceLock::new();
 static HOOK_GET_THEME_SYS_COLOR: OnceLock<RawDetour> = OnceLock::new();
 static HOOK_GET_THEME_SYS_COLOR_BRUSH: OnceLock<RawDetour> = OnceLock::new();
+static HOOK_DRAW_EDGE: OnceLock<RawDetour> = OnceLock::new();
+static HOOK_DRAW_FRAME_CONTROL: OnceLock<RawDetour> = OnceLock::new();
 
 static ORIG_GET_SYSTEM_METRICS_FOR_DPI: OnceLock<FnGetSystemMetricsForDpi> = OnceLock::new();
 
@@ -121,6 +142,18 @@ impl HookGuard {
             s!("GetThemeSysColorBrush"),
             hooked_get_theme_sys_color_brush as *const (),
             &HOOK_GET_THEME_SYS_COLOR_BRUSH,
+        )?;
+        install_detour(
+            w!("user32.dll"),
+            s!("DrawEdge"),
+            hooked_draw_edge as *const (),
+            &HOOK_DRAW_EDGE,
+        )?;
+        install_detour(
+            w!("user32.dll"),
+            s!("DrawFrameControl"),
+            hooked_draw_frame_control as *const (),
+            &HOOK_DRAW_FRAME_CONTROL,
         )?;
         install_detour(
             w!("user32.dll"),
@@ -548,6 +581,11 @@ unsafe extern "system" fn hooked_get_system_metrics_for_dpi(index: i32, dpi: u32
     0
 }
 
+/// Intercepts the 4 core Win32 system color & brush queries (`GetSysColor*` / `GetThemeSysColor*`).
+///
+/// Acts as the global blanket layer for dark mode: whenever any UI component (menus, text, list views,
+/// or dialogs) asks Windows for a standard color or brush, we return our Classic Dark palette instead
+/// of the default light theme.
 unsafe extern "system" fn hooked_get_sys_color(index: i32) -> u32 {
     if theme::is_dark_mode()
         && let Some(color) = theme::dark_sys_color(index)
@@ -562,7 +600,6 @@ unsafe extern "system" fn hooked_get_sys_color(index: i32) -> u32 {
 
     0
 }
-
 unsafe extern "system" fn hooked_get_sys_color_brush(index: i32) -> HBRUSH {
     if theme::is_dark_mode()
         && let Some(brush) = theme::dark_sys_color_brush(index)
@@ -577,7 +614,6 @@ unsafe extern "system" fn hooked_get_sys_color_brush(index: i32) -> HBRUSH {
 
     HBRUSH::default()
 }
-
 unsafe extern "system" fn hooked_get_theme_sys_color(htheme: isize, color_id: i32) -> u32 {
     if theme::is_dark_mode()
         && let Some(color) = theme::dark_sys_color(color_id)
@@ -606,4 +642,319 @@ unsafe extern "system" fn hooked_get_theme_sys_color_brush(htheme: isize, color_
     }
 
     HBRUSH::default()
+}
+
+/// Intercepts `user32!DrawEdge` during dark mode to manually paint 3D borders with our dark palette.
+///
+/// # Why hook this?
+/// Windows' native `DrawEdge` hardcodes its own system-wide light-gray/white brushes directly into
+/// borders (bypassing normal theme queries). By hijacking this API, we prevent the system
+/// from drawing harsh white highlights and paint subdued dark 3D borders instead.
+///
+/// # Scope & Simplicity
+/// Typically called for non-interactive or static borders (such as scrollbar thumbs/tracks, status bar
+/// dividers, and group frames) without hover (`DFCS_HOT`) or dynamic press tracking, so it simply delegates
+/// both border and optional interior fill (`BF_MIDDLE`) directly to `draw_dark_edge`.
+unsafe extern "system" fn hooked_draw_edge(
+    hdc: HDC,
+    qrc: *mut RECT,
+    edge: DRAWEDGE_FLAGS,
+    grf_flags: DRAW_EDGE_FLAGS,
+) -> BOOL {
+    if theme::is_dark_mode()
+        && !hdc.is_invalid()
+        && let Some(rect_ref) = unsafe { qrc.as_mut() }
+        // Only handle normal rectangular borders; pass diagonal/non-standard shapes to native DrawEdge
+        && (grf_flags & BF_DIAGONAL).0 == 0
+    {
+        let mut rc = *rect_ref;
+        draw_dark_edge(hdc, &mut rc, edge, grf_flags);
+
+        // If the caller requested `BF_ADJUST`, write back the shrunken interior bounding box
+        // (excluding painted 1px/2px borders) so subsequent text/icon layout won't overlap the 3D border lines.
+        //
+        // "If this flag is passed, shrink the rectangle pointed to by the qrc parameter to exclude the edges that were drawn.
+        //  If this flag is not passed, then do not change the rectangle pointed to by the qrc parameter."
+        // REF: https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-drawedge#parameters
+        if (grf_flags & BF_ADJUST).0 != 0 {
+            *rect_ref = rc;
+        }
+
+        return TRUE;
+    }
+
+    if let Some(detour) = HOOK_DRAW_EDGE.get() {
+        let original: FnDrawEdge = unsafe { std::mem::transmute(detour.trampoline()) };
+        return unsafe { original(hdc, qrc, edge, grf_flags) };
+    }
+
+    FALSE
+}
+
+/// Intercepts `user32!DrawFrameControl` during dark mode to manually render push buttons with our dark palette.
+///
+/// # Why hook this?
+/// Unlike raw border calls, Windows uses `DrawFrameControl` to paint complete native push buttons
+/// (e.g., dialog OK/Cancel buttons, `DirectUIHWND` command bar buttons). Native rendering hardcodes
+/// light-gray button faces and white highlight bevels.
+///
+/// # Parameters Breakdown
+/// - `u_type`: High-level control category (`DFC_BUTTON`, `DFC_SCROLL`, etc.). We only intercept `DFC_BUTTON`.
+/// - `u_state`: Bitmask packing both sub-types and visual modifiers into distinct bit ranges:
+///   ├── Sub-type bits (low range):  `DFCS_BUTTONPUSH` (standard push button vs. checkbox/radio).
+///   ├── State bits (mid range):     `DFCS_PUSHED` / `DFCS_CHECKED` (sunken state), `DFCS_HOT` (hover).
+///   └── Style bits (high range):    `DFCS_FLAT` (flat card), `DFCS_MONO` (monochrome outline).
+///
+/// # Mechanics
+/// - Filters exclusively for push buttons (`DFC_BUTTON` + `DFCS_BUTTONPUSH`), passing all other controls to native.
+/// - Determines 3D relief: sunken when pressed/checked, raised when unpressed.
+/// - Delegates border drawing to `draw_dark_edge`, then manually paints the button body with interactive feedback:
+///   slightly brighter gray (`COLOR_3DLIGHT`) on hover (`DFCS_HOT`), or default pure dark (`COLOR_BTNFACE`).
+unsafe extern "system" fn hooked_draw_frame_control(
+    hdc: HDC,
+    lprc: *mut RECT,
+    u_type: DFC_TYPE,
+    u_state: DFCS_STATE,
+) -> BOOL {
+    if theme::is_dark_mode()
+        && !hdc.is_invalid()
+        && u_type == DFC_BUTTON
+        && (u_state & DFCS_BUTTONPUSH).0 != 0
+        && let Some(rect_ref) = unsafe { lprc.as_mut() }
+    {
+        let mut rc = *rect_ref;
+        let pressed = (u_state & (DFCS_PUSHED | DFCS_CHECKED)).0 != 0;
+
+        let edge = if pressed {
+            BDR_SUNKENOUTER | BDR_SUNKENINNER
+        } else {
+            BDR_RAISEDOUTER | BDR_RAISEDINNER
+        };
+
+        // Default baseline for native push buttons
+        //
+        // 1. `BF_RECT`: A convenience macro for `(BF_LEFT | BF_TOP | BF_RIGHT | BF_BOTTOM)`.
+        //    Grants drawing permission for all four borders; omitting this would skip all 4 border
+        //    checks in `draw_pass`, rendering the button completely frameless.
+        // 2. `BF_SOFT`: The standard low-contrast attribute used by the vast majority of classic buttons.
+        //    Replaces harsh 100% white highlights with subtle tones to ensure an elegant 1px-thin feel under dark mode.
+        //
+        // If the caller explicitly requests flat (`DFCS_FLAT`) or monochrome (`DFCS_MONO`), those branches
+        // take priority inside `draw_dark_edge`, rendering the baseline `BF_SOFT` harmlessly ignored.
+        let mut flags = BF_RECT | BF_SOFT;
+        if (u_state & DFCS_FLAT).0 != 0 {
+            flags |= BF_FLAT;
+        }
+        if (u_state & DFCS_MONO).0 != 0 {
+            flags |= BF_MONO;
+        }
+        draw_dark_edge(hdc, &mut rc, edge, flags);
+
+        let fill_color = if !pressed && (u_state & DFCS_HOT).0 != 0 {
+            COLOR_3DLIGHT.0
+        } else {
+            COLOR_BTNFACE.0
+        };
+        if rc.left < rc.right
+            && rc.top < rc.bottom
+            && let Some(brush) = theme::dark_sys_color_brush(fill_color)
+        {
+            unsafe { FillRect(hdc, &raw const rc, brush) };
+        }
+
+        // Same as `BF_ADJUST` in `hooked_draw_edge`: return the 2px-shrunken core rect to the caller.
+        if (u_state & DFCS_ADJUSTRECT).0 != 0 {
+            *rect_ref = rc;
+        }
+        return TRUE;
+    }
+
+    if let Some(detour) = HOOK_DRAW_FRAME_CONTROL.get() {
+        let original: FnDrawFrameControl = unsafe { std::mem::transmute(detour.trampoline()) };
+        return unsafe { original(hdc, lprc, u_type, u_state) };
+    }
+
+    FALSE
+}
+
+/// Custom dark-mode drawing engine for classic Win32 borders (`DrawEdge`).
+/// Paints 1px pixel strips using the Classic Dark palette to avoid glaring white lines.
+///
+/// REF: <https://github.com/reactos/reactos/blob/master/win32ss/user/user32/windows/draw.c>
+///
+/// # Architecture of `flags` (Border Options)
+/// ```text
+/// flags
+/// ├── 1. Primary Style (Choose one of three modes):
+/// │    ├── `BF_MONO`  ──► Flat monochrome outline (same color on all 4 sides)
+/// │    ├── `BF_FLAT`  ──► Flat 2D card style (no 3D lighting)
+/// │    └── (Default)  ──► Classic 3D relief (governed by `edge`: raised vs. sunken)
+/// │
+/// └── 2. Modifiers & Add-ons:
+///      ├── Sides:     `BF_RECT`, `BF_TOP`, `BF_LEFT`... (which edges to draw)
+///      ├── Lighting:  `BF_SOFT` (for 3D: softens highlights for a subtle 1px feel)
+///      ├── Fill:      `BF_MIDDLE` (fills the inside core with background color)
+///      └── Geometry:  `BF_ADJUST` (shrinks the input rect by painted border thickness)
+/// ```
+fn draw_dark_edge(hdc: HDC, rc: &mut RECT, edge: DRAWEDGE_FLAGS, flags: DRAW_EDGE_FLAGS) {
+    let fill_line = |left: i32, top: i32, right: i32, bottom: i32, color_id: i32| {
+        // Ensure strictly positive dimensions (`left < right` && `top < bottom`).
+        // Repeated edge padding or zero-sized controls can cause inverted coordinates
+        // (width/height <= 0), which would trigger visual glitches or GDI render bugs.
+        if left < right
+            && top < bottom
+            && let Some(brush) = theme::dark_sys_color_brush(color_id)
+        {
+            let line = RECT {
+                left,
+                top,
+                right,
+                bottom,
+            };
+            unsafe { FillRect(hdc, &raw const line, brush) };
+        }
+    };
+
+    // Draws a single 1px-thick rectangular ring and shrinks `rc` inward by 1px.
+    //
+    // # Why 2px & why shrink?
+    // Classic Win32 3D borders consist of two 1px rings (Outer + Inner). Each pass works like
+    // a moving cursor: it paints the current outermost edge FIRST, then steps `rc` inward by 1px
+    // so the next ring (or the `BF_MIDDLE` background fill) never overwrites what was just drawn.
+    //
+    // ```text
+    // Example: 100x100 rect ([0 .. 100])
+    //
+    //   ■ ■ ■ ■ ■ ▓   <-- Pass 1 (Outer): ■ = Top/Left (tl_color), ▓ = Bottom/Right (br_color)
+    //   ■ □ □ □ ▒ ▓       Paints [0..1] & [99..100], then shrinks rc to [1..99]
+    //   ■ □ · · ▒ ▓   <-- Pass 2 (Inner): □ = Top/Left (tl_color), ▒ = Bottom/Right (br_color)
+    //   ■ □ · · ▒ ▓       Paints [1..2] & [98..99],  then shrinks rc to [2..98]
+    //   ■ ▒ ▒ ▒ ▒ ▓   <-- Core (·): remaining [2..98] is left untouched for `BF_MIDDLE` / text
+    //   ▓ ▓ ▓ ▓ ▓ ▓
+    // ```
+    //
+    // # Parameters
+    // - `tl_color` (Top-Left):     Color for Top & Left sides (bright when raised, dark when sunken).
+    // - `br_color` (Bottom-Right): Color for Bottom & Right sides (dark when raised, bright when sunken).
+    //
+    // - `+1` vs `-1` bounds: Top/Left start at `0` and step inward (`+1`), while Bottom/Right sit
+    //   at the far boundary (`100`) and step backward (`-1`) so lines stay strictly inside `rc`.
+    let mut draw_pass = |tl_color: i32, br_color: i32| {
+        if (flags & BF_TOP).0 != 0 {
+            fill_line(rc.left, rc.top, rc.right, rc.top + 1, tl_color);
+        }
+        if (flags & BF_LEFT).0 != 0 {
+            fill_line(rc.left, rc.top, rc.left + 1, rc.bottom, tl_color);
+        }
+        if (flags & BF_BOTTOM).0 != 0 {
+            fill_line(rc.left, rc.bottom - 1, rc.right, rc.bottom, br_color);
+        }
+        if (flags & BF_RIGHT).0 != 0 {
+            fill_line(rc.right - 1, rc.top, rc.right, rc.bottom, br_color);
+        }
+
+        if (flags & BF_TOP).0 != 0 {
+            rc.top += 1;
+        }
+        if (flags & BF_LEFT).0 != 0 {
+            rc.left += 1;
+        }
+        if (flags & BF_BOTTOM).0 != 0 {
+            rc.bottom -= 1;
+        }
+        if (flags & BF_RIGHT).0 != 0 {
+            rc.right -= 1;
+        }
+    };
+
+    // `BF_SOFT`: Low-contrast attribute present on toolbar buttons, status bars, and header dividers.
+    //
+    // - Without BF_SOFT:
+    //   Outer = glaring pure white, Inner = shadow/gray. The sharp contrast creates two distinct
+    //   steps, making the heavy 2px 3D bevel glaringly obvious.
+    // - With BF_SOFT:
+    //   Outer is dimmed and Inner is balanced. By collapsing the contrast across both rings,
+    //   the two steps blend together, tricking the eye into seeing an apparent 1px-thin frame.
+    let bf_soft = (flags & BF_SOFT).0 != 0;
+
+    // 1. Monochrome mode: zero 3D, uniform outline on all sides
+    if (flags & BF_MONO).0 != 0 {
+        draw_pass(COLOR_WINDOWFRAME.0, COLOR_WINDOWFRAME.0);
+    }
+    // 2. Flat mode: dark outline + flat body fill
+    else if (flags & BF_FLAT).0 != 0 {
+        if (edge & (BDR_RAISEDOUTER | BDR_SUNKENOUTER)).0 != 0 {
+            draw_pass(COLOR_BTNSHADOW.0, COLOR_BTNSHADOW.0);
+        }
+        if (edge & (BDR_RAISEDINNER | BDR_SUNKENINNER)).0 != 0 {
+            draw_pass(COLOR_BTNFACE.0, COLOR_BTNFACE.0);
+        }
+    }
+    // 3. Default 3D mode: classic raised / sunken bevel with light-source physics
+    //
+    // Palette contrast map (Top-Left `tl` vs. Bottom-Right `br`):
+    // ├── Unpressed (Raised Bevel):
+    // │   ├── Outer (pass 1): tl = COLOR_BTNHIGHLIGHT (white) / br = COLOR_3DDKSHADOW (black)
+    // │   └── Inner (pass 2): tl = COLOR_3DLIGHT (gray)       / br = COLOR_BTNSHADOW (shadow)
+    // │       (Creates an outward-protruding 3D button illusion)
+    // │
+    // └── Pressed (Sunken Bevel): Colors are inverted!
+    //     ├── Outer (pass 1): tl = COLOR_3DDKSHADOW (black) / br = COLOR_BTNHIGHLIGHT (white)
+    //     └── Inner (pass 2): tl = COLOR_BTNSHADOW (shadow) / br = COLOR_3DLIGHT (gray)
+    //         (Creates an inward-depressed cavity illusion)
+    //
+    // Finally, if `BF_MIDDLE` is set, `COLOR_BTNFACE` fills the remaining 2px-shrunk core like a paint bucket.
+    else {
+        if (edge & BDR_RAISEDOUTER).0 != 0 {
+            let tl_color = if bf_soft {
+                COLOR_3DLIGHT.0
+            } else {
+                COLOR_BTNHIGHLIGHT.0
+            };
+            draw_pass(tl_color, COLOR_3DDKSHADOW.0);
+        } else if (edge & BDR_SUNKENOUTER).0 != 0 {
+            let tl_color = if bf_soft {
+                COLOR_BTNSHADOW.0
+            } else {
+                COLOR_3DDKSHADOW.0
+            };
+            draw_pass(tl_color, COLOR_BTNHIGHLIGHT.0);
+        }
+
+        if (edge & BDR_RAISEDINNER).0 != 0 {
+            let tl_color = if bf_soft {
+                COLOR_BTNHIGHLIGHT.0
+            } else {
+                COLOR_3DLIGHT.0
+            };
+            draw_pass(tl_color, COLOR_BTNSHADOW.0);
+        } else if (edge & BDR_SUNKENINNER).0 != 0 {
+            let tl_color = if bf_soft {
+                COLOR_3DDKSHADOW.0
+            } else {
+                COLOR_BTNSHADOW.0
+            };
+            draw_pass(tl_color, COLOR_3DLIGHT.0);
+        }
+    }
+
+    // NOTE:
+    // Unlike modern drawing engines with clipping masks, Win32 `DrawEdge` operates
+    // sequentially from the outer edges inward.
+    //
+    // During the previous outer (`BDR_OUTER`) and inner (`BDR_INNER`) border drawing passes,
+    // each active side (left/top/right/bottom) incrementally shrinks (deflates) `rc` by 1px
+    // (e.g. `rc.left += 1`, `rc.right -= 1`).
+    //
+    // By the time execution reaches this point, all edge border pixels have already been
+    // stripped away. `rc` now points strictly to the remaining "cavity" (the interior bounds).
+    // Therefore, directly filling `*rc` paints only the button face background without
+    // overwriting any previously drawn borders.
+    if (flags & BF_MIDDLE).0 != 0
+        && rc.left < rc.right
+        && rc.top < rc.bottom
+        && let Some(brush) = theme::dark_sys_color_brush(COLOR_BTNFACE.0)
+    {
+        unsafe { FillRect(hdc, &raw const *rc, brush) };
+    }
 }
