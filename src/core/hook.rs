@@ -19,7 +19,8 @@ use windows::Win32::Graphics::Gdi::{
     DFC_SCROLL, DFC_TYPE, DFCS_ADJUSTRECT, DFCS_BUTTONPUSH, DFCS_CHECKED, DFCS_FLAT, DFCS_HOT,
     DFCS_INACTIVE, DFCS_MONO, DFCS_PUSHED, DFCS_SCROLLCOMBOBOX, DFCS_SCROLLDOWN, DFCS_SCROLLLEFT,
     DFCS_SCROLLRIGHT, DFCS_SCROLLSIZEGRIP, DFCS_SCROLLSIZEGRIPRIGHT, DFCS_SCROLLUP, DFCS_STATE,
-    DRAW_EDGE_FLAGS, DRAWEDGE_FLAGS, FillRect, GetObjectW, HBRUSH, HDC, LOGBRUSH,
+    DRAW_EDGE_FLAGS, DRAWEDGE_FLAGS, FillRect, GetObjectW, HBRUSH, HDC, LOGBRUSH, PATINVERT,
+    PatBlt, SelectObject, WindowFromDC,
 };
 use windows::Win32::System::LibraryLoader::{
     GetModuleHandleW, GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
@@ -27,8 +28,8 @@ use windows::Win32::System::LibraryLoader::{
 use windows::Win32::System::SystemInformation::OSVERSIONINFOW;
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CWPSTRUCT, CallNextHookEx, HHOOK, HMENU, MENUITEMINFOW, MFT_OWNERDRAW, MIIM_FTYPE,
-    SM_CYFIXEDFRAME, SetWindowsHookExW, UnhookWindowsHookEx, WH_CALLWNDPROC, WM_CREATE,
+    CWPSTRUCT, CallNextHookEx, GetClassNameW, HHOOK, HMENU, MENUITEMINFOW, MFT_OWNERDRAW,
+    MIIM_FTYPE, SM_CYFIXEDFRAME, SetWindowsHookExW, UnhookWindowsHookEx, WH_CALLWNDPROC, WM_CREATE,
 };
 use windows::core::{BOOL, Error, GUID, HRESULT, PCSTR, PCWSTR, Result, s, w};
 
@@ -80,6 +81,7 @@ type FnDrawFrameControl = unsafe extern "system" fn(
     u_state: DFCS_STATE,
 ) -> BOOL;
 type FnFillRect = unsafe extern "system" fn(hdc: HDC, lprc: *const RECT, hbr: HBRUSH) -> i32;
+type FnInvertRect = unsafe extern "system" fn(hdc: HDC, lprc: *const RECT) -> BOOL;
 
 static HOOK_NT_OPEN_SECTION: OnceLock<RawDetour> = OnceLock::new();
 static HOOK_CO_CREATE_INSTANCE: OnceLock<RawDetour> = OnceLock::new();
@@ -93,6 +95,7 @@ static HOOK_GET_THEME_SYS_COLOR_BRUSH: OnceLock<RawDetour> = OnceLock::new();
 static HOOK_DRAW_EDGE: OnceLock<RawDetour> = OnceLock::new();
 static HOOK_DRAW_FRAME_CONTROL: OnceLock<RawDetour> = OnceLock::new();
 static HOOK_FILL_RECT: OnceLock<RawDetour> = OnceLock::new();
+static HOOK_INVERT_RECT: OnceLock<RawDetour> = OnceLock::new();
 
 static ORIG_GET_SYSTEM_METRICS_FOR_DPI: OnceLock<FnGetSystemMetricsForDpi> = OnceLock::new();
 
@@ -164,6 +167,12 @@ impl HookGuard {
             s!("FillRect"),
             hooked_fill_rect as *const (),
             &HOOK_FILL_RECT,
+        )?;
+        install_detour(
+            w!("user32.dll"),
+            s!("InvertRect"),
+            hooked_invert_rect as *const (),
+            &HOOK_INVERT_RECT,
         )?;
         install_detour(
             w!("user32.dll"),
@@ -1185,4 +1194,68 @@ unsafe extern "system" fn hooked_fill_rect(hdc: HDC, lprc: *const RECT, hbr: HBR
     }
 
     0
+}
+
+/// Returns `true` when `hdc` belongs to a Win32 `"ScrollBar"` control.
+fn is_scrollbar_dc(hdc: HDC) -> bool {
+    let hwnd = unsafe { WindowFromDC(hdc) };
+    if hwnd.0.is_null() {
+        return false;
+    }
+
+    let mut cls = [0u16; 16];
+    let len = unsafe { GetClassNameW(hwnd, &mut cls) } as usize;
+    let scrollbar_cls = w!("ScrollBar");
+
+    len > 0 && &cls[..len] == unsafe { scrollbar_cls.as_wide() }
+}
+
+/// Intercepts `user32!InvertRect` during dark mode so pressed scrollbar tracks
+/// dim-highlight via `PATINVERT` instead of inverting to bright white.
+///
+/// # Why `#222222` + `PATINVERT` instead of a solid fill?
+///
+/// Windows calls `InvertRect` both when you press AND when you release the mouse button.
+/// If we just painted a solid color, releasing the mouse wouldn't restore the original track.
+/// Using `PATINVERT` (XOR) works like a toggle switch because `XORing` twice restores the original
+/// color (`(A ^ B) ^ B == A`), turning `#1A1A1A` into a subtle `#383838` instead of glaring `#FFFFFF`:
+///
+/// ```text
+/// ├── 1. Track painted earlier by hooked_fill_rect -> hdc already holds #1A1A1A (COLOR_SCROLLBAR)
+/// │
+/// ├── 2. Mouse pressed -> system calls InvertRect() -> enters hooked_invert_rect
+/// │    ├──> SelectObject(hdc, #222222) borrows our dim brush (saving old_brush)
+/// │    ├──> PatBlt(..., PATINVERT) reads #1A1A1A from hdc and XORs it with #222222:
+/// │    │    #1A1A1A ^ #222222 = #383838 (subtle dark-gray highlight, no white flash)
+/// │    └──> SelectObject(hdc, old_brush) returns the original brush & exits
+/// │
+/// └── 3. Mouse released -> system calls InvertRect() again -> re-enters hooked_invert_rect
+///      ├──> SelectObject(hdc, #222222) borrows our dim brush again
+///      ├──> PatBlt(..., PATINVERT) XORs the #383838 pixels on hdc a second time:
+///      │    #383838 ^ #222222 = #1A1A1A (snaps cleanly back to original color via (A ^ B) ^ B == A)
+///      └──> SelectObject(hdc, old_brush) returns the original brush & exits
+/// ```
+unsafe extern "system" fn hooked_invert_rect(hdc: HDC, lprc: *const RECT) -> BOOL {
+    if theme::is_dark_mode()
+        && !hdc.is_invalid()
+        && is_scrollbar_dc(hdc)
+        && let Some(rc) = unsafe { lprc.as_ref() }
+        && let Some(brush) = theme::dark_scroll_invert_brush()
+    {
+        let w = rc.right - rc.left;
+        let h = rc.bottom - rc.top;
+        let old_brush = unsafe { SelectObject(hdc, brush.into()) };
+        let ok = unsafe { PatBlt(hdc, rc.left, rc.top, w, h, PATINVERT) };
+        if !old_brush.is_invalid() {
+            unsafe { SelectObject(hdc, old_brush) };
+        }
+        return ok;
+    }
+
+    if let Some(detour) = HOOK_INVERT_RECT.get() {
+        let original: FnInvertRect = unsafe { std::mem::transmute(detour.trampoline()) };
+        return unsafe { original(hdc, lprc) };
+    }
+
+    FALSE
 }

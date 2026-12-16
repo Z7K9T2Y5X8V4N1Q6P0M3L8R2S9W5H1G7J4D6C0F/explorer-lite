@@ -144,8 +144,10 @@ impl<H: WindowHandler + 'static> MainWindow<H> {
                     // Let the active shell view consume navigation/editing accelerators (e.g., Ctrl+C, F5, Delete)
                     // before normal character translation and dispatching to the focused window.
                     if !self.handler.translate_accelerator(self.hwnd, &msg) {
-                        let _ = unsafe { TranslateMessage(&raw const msg) };
-                        unsafe { DispatchMessageW(&raw const msg) };
+                        unsafe {
+                            let _ = TranslateMessage(&raw const msg);
+                            DispatchMessageW(&raw const msg);
+                        }
                     }
                 }
             }

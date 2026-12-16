@@ -114,3 +114,14 @@ pub fn dark_sys_color_brush(index: i32) -> Option<HBRUSH> {
         .filter(|&raw| raw != 0)
         .map(|raw| HBRUSH(raw as *mut _))
 }
+
+/// Returns a globally cached solid `HBRUSH` used with `PATINVERT` to dim-highlight
+/// pressed scrollbar track areas in dark mode without inverting to bright white.
+#[must_use]
+pub fn dark_scroll_invert_brush() -> Option<HBRUSH> {
+    static INVERT_BRUSH: OnceLock<usize> = OnceLock::new();
+    let raw = *INVERT_BRUSH
+        .get_or_init(|| unsafe { CreateSolidBrush(COLORREF(rgb(0x22, 0x22, 0x22))) }.0 as usize);
+
+    (raw != 0).then_some(HBRUSH(raw as *mut _))
+}
