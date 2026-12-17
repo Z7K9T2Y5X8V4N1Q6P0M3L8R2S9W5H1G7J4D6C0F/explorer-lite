@@ -77,7 +77,13 @@ impl<H: WindowHandler + 'static> MainWindow<H> {
             hInstance: hinstance,
             hIcon: HICON::default(),
             hCursor: HCURSOR::default(),
-            hbrBackground: HBRUSH((COLOR_WINDOW.0 + 1) as *mut _),
+            hbrBackground: if theme::is_dark_mode()
+                && let Some(brush) = theme::dark_sys_color_brush(COLOR_WINDOW.0)
+            {
+                brush
+            } else {
+                HBRUSH((COLOR_WINDOW.0 + 1) as *mut _)
+            },
             lpszMenuName: PCWSTR::null(),
             lpszClassName: WINDOW_CLASS_NAME,
             hIconSm: HICON::default(),

@@ -45,8 +45,8 @@ sequenceDiagram
 
         Main->>Main: on_app_message(WM_APP_LAYOUT)
         Main->>Main: Restore saved placement (while still hidden) & layout both controls (IExplorerBrowser + IFileOpenDialog)
-        Main->>Main: ShowWindow(hwnd, show_cmd) + UpdateWindow(hwnd)
-        Note over Main,STA: Reveal window after layout to minimize content flicker
+        Main->>Main: reveal_window(hwnd, show_cmd): DWMWA_CLOAK(TRUE) -> ShowWindow + UpdateWindow -> DwmFlush -> DWMWA_CLOAK(FALSE)
+        Note over Main,STA: Reveal window while cloaked across first paint to eliminate startup white flash
     end
 
     rect rgb(255, 240, 240)
@@ -69,8 +69,8 @@ sequenceDiagram
 
 ## Key Invariants
 
-1. **Why `WM_APP_LAYOUT` lays out controls before `ShowWindow`**:
-   Even though `ShowWindow` triggers `WM_SIZE`, laying out both controls while the host window is still hidden ensures they already have the restored placement and exact child bounds before the window is revealed, helping minimize window content flicker on startup.
+1. **Why `WM_APP_LAYOUT` lays out controls before `reveal_window` (and why `reveal_window` cloaks the window)**:
+   Even though `ShowWindow` triggers `WM_SIZE`, laying out both controls while the host window is still hidden ensures they already have the restored placement and exact child bounds before the window is revealed. Wrapping `ShowWindow` + `UpdateWindow` + `DwmFlush` inside `DWMWA_CLOAK` ensures DWM does not present the unpainted initial surface before the first synchronous `WM_PAINT` completes, eliminating the startup white flash.
 2. **Why `WM_CLOSE` does not call `DestroyWindow` directly**:
    The `IFileOpenDialog` child window lives on the `"address-bar-sta"` thread. Destroying `host_hwnd` while `dialog.Show(None)` is still running would leave the child dialog with a dangling parent. Instead, `on_close()` posts `IDCANCEL` to unwind the modal loop, waits for `WM_APP_DIALOG_CLOSED`, joins the STA thread, tears down `ShellBrowser`, and only then calls `DestroyWindow(hwnd)`.
 3. **Why `wait_for_init()` pumps UI messages instead of a plain sleep/wait**:

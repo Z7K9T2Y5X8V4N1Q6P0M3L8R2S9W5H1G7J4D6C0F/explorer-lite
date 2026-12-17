@@ -18,16 +18,18 @@ use std::cell::Cell;
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
-use windows::Win32::Foundation::{ERROR_BUSY, HWND, LPARAM, RECT, WPARAM};
+use windows::Win32::Foundation::{ERROR_BUSY, FALSE, HWND, LPARAM, RECT, TRUE, WPARAM};
+use windows::Win32::Graphics::Dwm::{DWMWA_CLOAK, DwmFlush, DwmSetWindowAttribute};
 use windows::Win32::Graphics::Gdi::UpdateWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, VK_CONTROL, VK_F5, VK_MENU, VK_SHIFT, VK_W,
 };
 use windows::Win32::UI::Shell::{IShellItem, SICHINT_CANONICAL};
 use windows::Win32::UI::WindowsAndMessaging::{
-    DestroyWindow, GetClientRect, MSG, PostMessageW, ShowWindow, WM_APP, WM_CLOSE, WM_KEYDOWN,
+    DestroyWindow, GetClientRect, MSG, PostMessageW, SHOW_WINDOW_CMD, ShowWindow, WM_APP, WM_CLOSE,
+    WM_KEYDOWN,
 };
-use windows::core::{AgileReference, Result};
+use windows::core::{AgileReference, BOOL, Result};
 
 const WM_APP_EVENT: u32 = WM_APP + 3;
 const BACKSPACE_COOLDOWN: Duration = Duration::from_millis(180);
@@ -314,10 +316,7 @@ impl WindowHandler for AppController {
 
                 if let Some(show_cmd) = initial_show_cmd {
                     self.shown = true;
-                    unsafe {
-                        let _ = ShowWindow(hwnd, show_cmd);
-                        let _ = UpdateWindow(hwnd);
-                    }
+                    reveal_window(hwnd, show_cmd);
                 }
             }
             WM_APP_EVENT => {
@@ -402,6 +401,78 @@ impl WindowHandler for AppController {
             }
         }
         false
+    }
+}
+
+/// Reveals the window using DWM Cloaking to achieve zero-flicker cold startup.
+///
+/// # Why this exists (Prevent Startup White Flash)
+/// In short: **Tell DWM to hold off painting the blank intermediate frames until
+/// `UpdateWindow` has fully finished rendering the UI.**
+///
+/// Under classical Win32, `ShowWindow` immediately exposes the unpainted window surface
+/// to DWM composition before our heavy Shell components (`IExplorerBrowser` and
+/// `IFileOpenDialog`) finish their first paint, causing a brief white flash.
+///
+/// Cloaking the window keeps DWM from drawing it during this layout/paint window,
+/// ensuring the complete dark UI is presented in one clean shot.
+///
+/// # Execution Pipeline
+///
+/// ```text
+///  Win32 Window Manager          DWM Compositor            Display / Screen
+///        (CPU)                        (GPU)                     (User Eye)
+///          │                            │                            │
+///   [1] DWMWA_CLOAK = TRUE              │                            │
+///   ───────────────────────────────► ┌──────┐                        │
+///                                    │CLOAK │                        │
+///                                    │ACTIVE│                        │
+///   [2] ShowWindow(SW_SHOW...)       └──────┘                        │
+///   ──► Window logically visible        │                            │
+///       (Geometry & HWND active)        │     (DWM drops window      │
+///          │                            │      from composition)     │
+///          ▼                            │             │              │
+///   [3] UpdateWindow()                  │             ▼              │
+///   ──► Synchronous WM_PAINT            │        [ INVISIBLE ] ──────►  Nothing changes!
+///       Children layout & render dark   │      (No white flash)         (Screen stays clean)
+///       surfaces into backbuffer        │                            │
+///          │                            │                            │
+///          ▼                            ▼                            │
+///   [4] DwmFlush() ───────────────► Wait for VSync /                 │
+///                                   GPU drain &                      │
+///                                   commit backbuffer                │
+///                                       │                            │
+///   [5] DWMWA_CLOAK = FALSE             ▼                            │
+///   ───────────────────────────────► ┌──────┐                        │
+///                                    │CLOAK │                        │
+///                                    │OFF!  │                        │
+///                                    └──────┘                        ▼
+///                                       │                      [ PERFECT FRAME ]
+///                                       └────────────────────► Fully painted dark UI
+///                                                              appears instantaneously!
+/// ```
+fn reveal_window(hwnd: HWND, show_cmd: SHOW_WINDOW_CMD) {
+    unsafe {
+        let cloaked = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_CLOAK,
+            std::ptr::from_ref(&TRUE).cast(),
+            size_of::<BOOL>() as u32,
+        )
+        .is_ok();
+
+        let _ = ShowWindow(hwnd, show_cmd);
+        let _ = UpdateWindow(hwnd);
+
+        if cloaked {
+            let _ = DwmFlush();
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_CLOAK,
+                std::ptr::from_ref(&FALSE).cast(),
+                size_of::<BOOL>() as u32,
+            );
+        }
     }
 }
 
