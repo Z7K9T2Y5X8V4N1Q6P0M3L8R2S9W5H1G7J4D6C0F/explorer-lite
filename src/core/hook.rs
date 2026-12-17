@@ -7,29 +7,32 @@ use std::ffi::c_void;
 use std::sync::OnceLock;
 use windows::Wdk::Foundation::OBJECT_ATTRIBUTES;
 use windows::Win32::Foundation::{
-    CLASS_E_CLASSNOTAVAILABLE, E_FAIL, FALSE, HANDLE, HMODULE, LPARAM, LRESULT, NTSTATUS, RECT,
-    STATUS_ACCESS_DENIED, TRUE, WPARAM,
+    CLASS_E_CLASSNOTAVAILABLE, COLORREF, E_FAIL, FALSE, HANDLE, HMODULE, LPARAM, LRESULT, NTSTATUS,
+    RECT, STATUS_ACCESS_DENIED, TRUE, WPARAM,
 };
 use windows::Win32::Graphics::Dwm::{DWMWA_TRANSITIONS_FORCEDISABLED, DwmSetWindowAttribute};
 use windows::Win32::Graphics::Gdi::{
     BDR_RAISEDINNER, BDR_RAISEDOUTER, BDR_SUNKENINNER, BDR_SUNKENOUTER, BF_ADJUST, BF_BOTTOM,
     BF_DIAGONAL, BF_FLAT, BF_LEFT, BF_MIDDLE, BF_MONO, BF_RECT, BF_RIGHT, BF_SOFT, BF_TOP,
     BS_PATTERN, COLOR_3DDKSHADOW, COLOR_3DLIGHT, COLOR_BTNFACE, COLOR_BTNHIGHLIGHT,
-    COLOR_BTNSHADOW, COLOR_BTNTEXT, COLOR_GRAYTEXT, COLOR_SCROLLBAR, COLOR_WINDOWFRAME, DFC_BUTTON,
-    DFC_SCROLL, DFC_TYPE, DFCS_ADJUSTRECT, DFCS_BUTTONPUSH, DFCS_CHECKED, DFCS_FLAT, DFCS_HOT,
-    DFCS_INACTIVE, DFCS_MONO, DFCS_PUSHED, DFCS_SCROLLCOMBOBOX, DFCS_SCROLLDOWN, DFCS_SCROLLLEFT,
-    DFCS_SCROLLRIGHT, DFCS_SCROLLSIZEGRIP, DFCS_SCROLLSIZEGRIPRIGHT, DFCS_SCROLLUP, DFCS_STATE,
-    DRAW_EDGE_FLAGS, DRAWEDGE_FLAGS, FillRect, GetObjectW, HBRUSH, HDC, LOGBRUSH, PATINVERT,
-    PatBlt, SelectObject, WindowFromDC,
+    COLOR_BTNSHADOW, COLOR_BTNTEXT, COLOR_GRAYTEXT, COLOR_MENU, COLOR_MENUTEXT, COLOR_SCROLLBAR,
+    COLOR_WINDOWFRAME, DFC_BUTTON, DFC_SCROLL, DFC_TYPE, DFCS_ADJUSTRECT, DFCS_BUTTONPUSH,
+    DFCS_CHECKED, DFCS_FLAT, DFCS_HOT, DFCS_INACTIVE, DFCS_MONO, DFCS_PUSHED, DFCS_SCROLLCOMBOBOX,
+    DFCS_SCROLLDOWN, DFCS_SCROLLLEFT, DFCS_SCROLLRIGHT, DFCS_SCROLLSIZEGRIP,
+    DFCS_SCROLLSIZEGRIPRIGHT, DFCS_SCROLLUP, DFCS_STATE, DRAW_EDGE_FLAGS, DRAWEDGE_FLAGS, FillRect,
+    GetObjectW, HBRUSH, HDC, LOGBRUSH, PATINVERT, PatBlt, SelectObject, SetBkColor, SetTextColor,
+    WindowFromDC,
 };
 use windows::Win32::System::LibraryLoader::{
     GetModuleHandleW, GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
 };
 use windows::Win32::System::SystemInformation::OSVERSIONINFOW;
 use windows::Win32::System::Threading::GetCurrentThreadId;
+use windows::Win32::UI::Controls::{DRAWITEMSTRUCT, ODT_MENU};
 use windows::Win32::UI::WindowsAndMessaging::{
     CWPSTRUCT, CallNextHookEx, GetClassNameW, HHOOK, HMENU, MENUITEMINFOW, MFT_OWNERDRAW,
     MIIM_FTYPE, SM_CYFIXEDFRAME, SetWindowsHookExW, UnhookWindowsHookEx, WH_CALLWNDPROC, WM_CREATE,
+    WM_DRAWITEM,
 };
 use windows::core::{BOOL, Error, GUID, HRESULT, PCSTR, PCWSTR, Result, s, w};
 
@@ -102,12 +105,12 @@ static ORIG_GET_SYSTEM_METRICS_FOR_DPI: OnceLock<FnGetSystemMetricsForDpi> = Onc
 /// RAII guard that installs process-wide Detour hooks and thread-level DWM hooks.
 #[derive(Debug, Default)]
 pub struct HookGuard {
-    dwm_hook: Option<HHOOK>,
+    wnd_msg_preprocess_hook: Option<HHOOK>,
 }
 
 impl Drop for HookGuard {
     fn drop(&mut self) {
-        if let Some(hhook) = self.dwm_hook.take() {
+        if let Some(hhook) = self.wnd_msg_preprocess_hook.take() {
             let _ = unsafe { UnhookWindowsHookEx(hhook) };
         }
     }
@@ -202,33 +205,33 @@ impl HookGuard {
             &HOOK_CO_GET_CLASS_OBJECT,
         )?;
 
-        let dwm_hook = unsafe {
+        let wnd_msg_preprocess_hook = unsafe {
             SetWindowsHookExW(
                 WH_CALLWNDPROC,
-                Some(disable_dwm_transitions_hook),
+                Some(wnd_msg_preprocess_hook),
                 None,
                 GetCurrentThreadId(),
             )?
         };
 
         Ok(Self {
-            dwm_hook: Some(dwm_hook),
+            wnd_msg_preprocess_hook: Some(wnd_msg_preprocess_hook),
         })
     }
 
     /// Installs only the thread-local DWM transition suppression hook on the current thread.
-    pub fn install_thread_dwm_hook() -> Result<Self> {
-        let dwm_hook = unsafe {
+    pub fn install_thread_msg_preprocess_hook() -> Result<Self> {
+        let wnd_msg_preprocess_hook = unsafe {
             SetWindowsHookExW(
                 WH_CALLWNDPROC,
-                Some(disable_dwm_transitions_hook),
+                Some(wnd_msg_preprocess_hook),
                 None,
                 GetCurrentThreadId(),
             )?
         };
 
         Ok(Self {
-            dwm_hook: Some(dwm_hook),
+            wnd_msg_preprocess_hook: Some(wnd_msg_preprocess_hook),
         })
     }
 }
@@ -316,23 +319,39 @@ fn install_detour(
     Ok(())
 }
 
-unsafe extern "system" fn disable_dwm_transitions_hook(
+unsafe extern "system" fn wnd_msg_preprocess_hook(
     hook_code: i32,
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
     if hook_code >= 0
         && let Some(cwp) = unsafe { (lparam.0 as *const CWPSTRUCT).as_ref() }
-        && cwp.message == WM_CREATE
     {
-        let _ = unsafe {
-            DwmSetWindowAttribute(
-                cwp.hwnd,
-                DWMWA_TRANSITIONS_FORCEDISABLED,
-                std::ptr::from_ref(&TRUE).cast(),
-                size_of::<BOOL>() as u32,
-            )
-        };
+        if cwp.message == WM_CREATE {
+            let _ = unsafe {
+                DwmSetWindowAttribute(
+                    cwp.hwnd,
+                    DWMWA_TRANSITIONS_FORCEDISABLED,
+                    std::ptr::from_ref(&TRUE).cast(),
+                    size_of::<BOOL>() as u32,
+                )
+            };
+        } else if cwp.message == WM_DRAWITEM
+            && theme::is_dark_mode()
+            && let Some(dis) = unsafe { (cwp.lParam.0 as *const DRAWITEMSTRUCT).as_ref() }
+            && dis.CtlType == ODT_MENU
+            && !dis.hDC.is_invalid()
+        {
+            // Seed owner-drawn menu DCs with dark `COLOR_MENU` / `COLOR_MENUTEXT` instead of
+            // `win32k`'s light `gpsi` defaults (`0x00F0F0F0` / `0x00000000`), fixing opaque text
+            // fills (e.g., `TravelBand` history dropdown items) that don't call `SetBkColor`.
+            if let Some(bg) = theme::dark_sys_color(COLOR_MENU.0) {
+                unsafe { SetBkColor(dis.hDC, COLORREF(bg)) };
+            }
+            if let Some(fg) = theme::dark_sys_color(COLOR_MENUTEXT.0) {
+                unsafe { SetTextColor(dis.hDC, COLORREF(fg)) };
+            }
+        }
     }
 
     unsafe { CallNextHookEx(None, hook_code, wparam, lparam) }

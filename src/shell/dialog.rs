@@ -347,7 +347,7 @@ fn run_dialog_sta_thread(
             return;
         }
     };
-    let _dwm_hook = HookGuard::install_thread_dwm_hook().ok();
+    let _wnd_msg_preprocess_hook = HookGuard::install_thread_msg_preprocess_hook().ok();
 
     let setup = (|| -> Result<(IFileOpenDialog, u32)> {
         let initial_folder = initial_agile.resolve()?;
