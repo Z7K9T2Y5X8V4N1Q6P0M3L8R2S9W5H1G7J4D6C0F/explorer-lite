@@ -198,6 +198,7 @@ impl AddressBar {
         let dlg_hwnd = self.hwnd();
         if !dlg_hwnd.0.is_null() {
             let _ = unsafe { PostMessageW(Some(dlg_hwnd), WM_APP_CLOSE, WPARAM(0), LPARAM(0)) };
+
             return true;
         }
         false
@@ -248,6 +249,8 @@ impl InitSignal {
 }
 
 /// Waits for the STA thread to finish setup, while keeping the UI message pump alive.
+///
+/// NOTE: Runs on the MAIN UI thread (not the STA thread).
 ///
 /// # Why we replaced `mpsc::sync_channel` with `MsgWaitForMultipleObjects`
 ///
@@ -372,10 +375,12 @@ fn run_dialog_sta_thread(
     let (dialog, cookie) = match setup {
         Ok(pair) => {
             init_signal.complete(Ok(()));
+
             pair
         }
         Err(err) => {
             init_signal.complete(Err(err));
+
             return;
         }
     };
@@ -783,7 +788,7 @@ impl IFileDialogEvents_Impl for DialogEvents_Impl {
         }
 
         if !first_attach && let Ok(folder) = unsafe { dialog.GetFolder() } {
-            // DO NOT call `isolate_rebar_only` directly here! The system is in an unstable state
+            // NOTE: DO NOT call `isolate_rebar_only` directly here! The system is in an unstable state
             // transition; mutating layouts synchronously causes reentrancy crashes.
             // We post `WM_APP_ISOLATE` to queue up the isolation pass at the very back of the line,
             // letting Windows finish its active work before we clean up the layout.
@@ -1184,15 +1189,16 @@ unsafe extern "system" fn dlg_subclass_proc(
             // Dismiss any active popup menu (e.g., navigation history dropdown) on this STA thread
             // so `IFileOpenDialog::Show()` isn't stuck inside a nested `TrackPopupMenu` loop after
             // `IDCANCEL` tears down the dialog window.
-            let _ = unsafe { EndMenu() };
-            let _ = unsafe {
-                PostMessageW(
+            unsafe {
+                let _ = EndMenu();
+                let _ = PostMessageW(
                     Some(hwnd),
                     WM_COMMAND,
                     WPARAM(IDCANCEL.0 as usize),
                     LPARAM(0),
-                )
-            };
+                );
+            }
+
             return LRESULT(0);
         }
         WM_NCDESTROY => unsafe {

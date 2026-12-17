@@ -8,6 +8,7 @@ use windows::Win32::Graphics::Gdi::{
     RDW_UPDATENOW, RedrawWindow,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::WindowsProgramming::MulDiv;
 use windows::Win32::UI::WindowsAndMessaging::{
     CREATESTRUCTW, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, CreateWindowExW, DefWindowProcW,
     DestroyWindow, DispatchMessageW, EnumChildWindows, GWLP_USERDATA, GetClientRect, GetMessageW,
@@ -134,7 +135,6 @@ impl<H: WindowHandler + 'static> MainWindow<H> {
     /// Runs the standard Win32 message loop until `WM_QUIT` is received.
     pub fn run_message_loop(&self) -> Result<i32> {
         let mut msg = MSG::default();
-
         loop {
             let ret = unsafe { GetMessageW(&raw mut msg, None, 0, 0).0 };
             match ret {
@@ -167,8 +167,11 @@ impl<H: WindowHandler + 'static> MainWindow<H> {
             && let Some(mmi) = unsafe { (lparam.0 as *mut MINMAXINFO).as_mut() }
         {
             let dpi = window_dpi(hwnd);
-            mmi.ptMinTrackSize.x = (BASE_MIN_TRACK_WIDTH * dpi + BASE_DPI / 2) / BASE_DPI;
-            mmi.ptMinTrackSize.y = (BASE_MIN_TRACK_HEIGHT * dpi + BASE_DPI / 2) / BASE_DPI;
+            // Scale base tracking size to current DPI with automatic integer rounding via `MulDiv`.
+            unsafe {
+                mmi.ptMinTrackSize.x = MulDiv(BASE_MIN_TRACK_WIDTH, dpi, BASE_DPI);
+                mmi.ptMinTrackSize.y = MulDiv(BASE_MIN_TRACK_HEIGHT, dpi, BASE_DPI);
+            }
             return LRESULT(0);
         }
 

@@ -270,79 +270,27 @@ impl WindowHandler for AppController {
         self.address_bar.as_ref().is_some_and(AddressBar::close)
     }
 
-    /// Cross-thread lifecycle of the host window and the embedded `IFileOpenDialog` (`"address-bar-sta"`):
+    /// Handles cross-thread lifecycle and queued UI messages for the host window.
     ///
-    /// # Why this looks complex
+    /// - `WM_APP_LAYOUT`: Restores placement and sizes child controls while hidden, then reveals
+    ///   the window on the first pass (`ShowWindow`) to minimize startup content flicker.
+    /// - `WM_APP_DIALOG_CLOSED`: Joins the `"address-bar-sta"` thread and destroys `ShellBrowser`
+    ///   before calling `DestroyWindow`, ensuring no child control outlives `host_hwnd`.
     ///
-    /// `IFileOpenDialog::Show()` blocks whatever thread it runs on inside its own modal loop.
-    /// If we ran it on the main thread, `ShellBrowser`'s shortcuts (Ctrl+C, Delete, F2) would freeze!
-    /// So we banish the dialog to a background STA thread, strip its borders, and stuff it into our window.
-    ///
-    /// ```text
-    /// Startup: Two threads race in parallel, then meet at `WM_APP_LAYOUT` for a zero-flicker show
-    /// │
-    /// ├── 1. [Main Thread] `main.rs: run()` calls `MainWindow::create(controller)`
-    /// │    └──> `CreateWindowExW` creates the host window (still HIDDEN, no `WS_VISIBLE` yet)
-    /// │         └──> Windows synchronously fires `WM_CREATE` -> calls `AppController::on_create()`
-    /// │
-    /// ├── 2. [Main Thread] `on_create()` spawns both controls
-    /// │    ├──> Creates bottom `ShellBrowser::new()` on this main thread
-    /// │    └──> Calls `AddressBar::new()` -> spawns `"address-bar-sta"` thread & blocks at `wait_for_init()`
-    /// │         (Pumps UI messages to prevent deadlocks if COM setup queries `host_hwnd` via `SendMessage`!)
-    /// │         └──> [STA Thread] `run_dialog_sta_thread()`:
-    /// │              ├── Sets up STA COM (`ComGuard`) & thread DWM hook (disables dialog popup animation)
-    /// │              ├── Creates `IFileOpenDialog` & hooks up `DialogEvents`
-    /// │              └── Calls `init_signal.complete(Ok(()))` (stashes result & sets Event green light)
-    /// │                  └──> Unblocks `wait_for_init()` -> `AddressBar::new()` returns!
-    /// │                  (Note: at this exact moment, `AddressBar` is just an empty shell; `dlg_hwnd` is still 0!)
-    /// │
-    /// ├── 3. [Parallel Race: Both threads now run at the SAME time!]
-    /// │    ├── Track A [Main Thread]:
-    /// │    │    └──> `MainWindow::create()` returns -> immediately enters `MainWindow::run_message_loop()`
-    /// │    │         (Keyboard shortcuts via `IShellView::TranslateAccelerator` are now 100% free & working!)
-    /// │    │
-    /// │    └── Track B [STA Thread]:
-    /// │         └──> Calls `dialog.Show(None)` (locks itself inside the dialog's own modal loop)
-    /// │              └──> First `DialogEvents::OnFolderChange()` fires (dialog HWND is born, not on screen yet):
-    /// │                   ├── Strips popup borders/titlebar -> turns dialog into a `WS_CHILD` control
-    /// │                   ├── Reparents it into our hidden host (`SetParent(dlg_hwnd, host_hwnd)`)
-    /// │                   ├── If the main thread already requested a jump (e.g. "C:\Windows") before `dlg_hwnd`
-    /// │                   │   existed, re-posts `WM_APP_SET_FOLDER` so that early jump isn't lost!
-    /// │                   └── Posts `WM_APP_LAYOUT` to `host_hwnd` ("I'm grafted in, go ahead and show!")
-    /// │
-    /// └── 4. [Meetup] Main thread picks up `WM_APP_LAYOUT` in `run_message_loop()` -> routed here:
-    ///      ├── Restores saved window position/size (kept `SW_HIDE`) & sizes both controls cleanly
-    ///      └── Calls `ShowWindow(hwnd, show_cmd)` -> reveals the finished window in one shot
-    /// ```
-    ///
-    /// ```text
-    /// Shutdown: Why trying to close the window doesn't destroy it right away
-    /// │
-    /// ├── 1. [Main Thread] User tries to close the window (e.g. Alt+F4 -> `WM_CLOSE`) -> `on_close()` returns `true`
-    /// │    └──> Why wait? The child dialog is still alive inside `host_hwnd` on another thread!
-    /// │         Destroying `host_hwnd` now would crash the child dialog (dangling parent).
-    /// │         Instead, we call `address_bar.close()` -> posts a fake `IDCANCEL` click to `dlg_hwnd`.
-    /// │
-    /// ├── 2. [STA Thread] Modal loop sees `IDCANCEL` and wakes up
-    /// │    ├── `dialog.Show(None)` finally unblocks and returns
-    /// │    ├── Unadvises events & EXPLICITLY runs `drop(dialog)` BEFORE telling the main thread to tear down
-    /// │    │   (guarantees the child COM object dies safely while `host_hwnd` is still alive!)
-    /// │    └── Posts `WM_APP_DIALOG_CLOSED` to `host_hwnd` ("I'm completely done!"), then exits thread
-    /// │
-    /// ├── 3. [Main Thread] Receives `WM_APP_DIALOG_CLOSED` -> routed here:
-    /// │    ├── `self.address_bar.take()` -> `Drop` calls `handle.join()` (waits until STA thread is 100% dead)
-    /// │    ├── `shell_browser.destroy()` -> tears down `IExplorerBrowser` while `host_hwnd` is still alive
-    /// │    └── NOW it's safe! Calls `DestroyWindow(hwnd)` -> triggers `WM_DESTROY`
-    /// │
-    /// └── 4. [Main Thread] `WM_DESTROY` fires
-    ///      └──> `on_destroy()` saves window position -> `MainWindow` posts `PostQuitMessage(0)` -> clean exit!
-    /// ```
+    /// See `docs/window-lifecycle.md` for the full cross-thread startup/shutdown sequence diagram.
     fn on_app_message(&mut self, hwnd: HWND, msg: u32) {
         match msg {
             WM_APP_DIALOG_CLOSED => {
                 self.address_bar.take();
 
                 if let Some(mut shell_browser) = self.shell_browser.take() {
+                    // NOTE: Do NOT call `ShellBrowser::destroy()` inside `ShellBrowser::Drop`!
+                    // `Destroy()` tears down child HWNDs and OLE drag-drop, which requires `host_hwnd` to still be alive.
+                    // If the window is forcefully killed (bypassing `WM_APP_DIALOG_CLOSED`), `Drop` runs at the very end
+                    // of `main()` after `host_hwnd` is already dead — calling `Destroy()` there would touch a dead HWND.
+                    //
+                    // `Unadvise` here is purely a safe COM memory cleanup; it doesn't require `host_hwnd` to still be alive,
+                    // so it's completely safe to call inside `Drop`.
                     shell_browser.destroy();
                 }
 
@@ -356,7 +304,8 @@ impl WindowHandler for AppController {
                 let initial_show_cmd = (!self.shown).then(|| restore_window_placement(hwnd));
 
                 // Layout controls while the window is still hidden.
-                // Do NOT remove this: even though ShowWindow triggers a WM_SIZE anyway,
+                //
+                // NOTE: Do NOT remove this: even though ShowWindow triggers a WM_SIZE anyway,
                 // doing it early here prevents the UI from visibly flashing on startup!
                 let mut rect = RECT::default();
                 if unsafe { GetClientRect(hwnd, &raw mut rect) }.is_ok() {

@@ -93,7 +93,7 @@ pub fn dark_sys_color(index: i32) -> Option<u32> {
 /// The returned brush is a process-wide shared singleton owned by `DARK_BRUSHES` for the entire
 /// application lifetime.
 ///
-/// **DO NOT call `DeleteObject()` on the returned handle!**
+/// NOTE: Do NOT call `DeleteObject()` on the returned handle.
 /// Destroying this brush will invalidate the global cache and break rendering across other UI controls.
 #[must_use]
 pub fn dark_sys_color_brush(index: i32) -> Option<HBRUSH> {
