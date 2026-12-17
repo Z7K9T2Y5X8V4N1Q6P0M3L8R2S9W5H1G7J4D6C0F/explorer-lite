@@ -785,6 +785,8 @@ unsafe extern "system" fn hooked_draw_frame_control(
 ///      ├── Fill:      `BF_MIDDLE` (fills the inside core with background color)
 ///      └── Geometry:  `BF_ADJUST` (shrinks the input rect by painted border thickness)
 /// ```
+///
+/// REF: <https://github.com/reactos/reactos/blob/master/win32ss/user/user32/windows/draw.c>
 fn draw_dark_edge(hdc: HDC, rc: &mut RECT, edge: DRAWEDGE_FLAGS, flags: DRAW_EDGE_FLAGS) {
     let fill_line = |left: i32, top: i32, right: i32, bottom: i32, color_id: i32| {
         // Ensure strictly positive dimensions (`left < right` && `top < bottom`).
@@ -987,6 +989,8 @@ fn draw_dark_button_face(hdc: HDC, rc: &mut RECT, u_state: DFCS_STATE) {
 }
 
 /// Paints a classic Win32 `DFC_SCROLL` control (scrollbar arrow button or size grip) in dark mode.
+///
+/// REF: <https://github.com/reactos/reactos/blob/master/win32ss/user/user32/windows/draw.c>
 fn draw_dark_scroll_control(hdc: HDC, rc: &mut RECT, u_state: DFCS_STATE) {
     // Figure out which scrollbar part to draw (up/down/left/right arrow, or corner size grip)
     // by keeping only the right-most 5 bits (`0x1F`, binary `...0001_1111`).
