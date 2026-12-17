@@ -7,21 +7,21 @@ use std::ffi::c_void;
 use std::sync::OnceLock;
 use windows::Wdk::Foundation::OBJECT_ATTRIBUTES;
 use windows::Win32::Foundation::{
-    CLASS_E_CLASSNOTAVAILABLE, COLORREF, E_FAIL, FALSE, HANDLE, HMODULE, LPARAM, LRESULT, NTSTATUS,
-    RECT, STATUS_ACCESS_DENIED, TRUE, WPARAM,
+    CLASS_E_CLASSNOTAVAILABLE, COLORREF, E_FAIL, FALSE, HANDLE, HMODULE, HWND, LPARAM, LRESULT,
+    NTSTATUS, RECT, STATUS_ACCESS_DENIED, TRUE, WPARAM,
 };
 use windows::Win32::Graphics::Dwm::{DWMWA_TRANSITIONS_FORCEDISABLED, DwmSetWindowAttribute};
 use windows::Win32::Graphics::Gdi::{
     BDR_RAISEDINNER, BDR_RAISEDOUTER, BDR_SUNKENINNER, BDR_SUNKENOUTER, BF_ADJUST, BF_BOTTOM,
     BF_DIAGONAL, BF_FLAT, BF_LEFT, BF_MIDDLE, BF_MONO, BF_RECT, BF_RIGHT, BF_SOFT, BF_TOP,
-    BS_PATTERN, COLOR_3DDKSHADOW, COLOR_3DLIGHT, COLOR_BTNFACE, COLOR_BTNHIGHLIGHT,
+    BS_PATTERN, BS_SOLID, COLOR_3DDKSHADOW, COLOR_3DLIGHT, COLOR_BTNFACE, COLOR_BTNHIGHLIGHT,
     COLOR_BTNSHADOW, COLOR_BTNTEXT, COLOR_GRAYTEXT, COLOR_MENU, COLOR_MENUTEXT, COLOR_SCROLLBAR,
-    COLOR_WINDOWFRAME, DFC_BUTTON, DFC_SCROLL, DFC_TYPE, DFCS_ADJUSTRECT, DFCS_BUTTONPUSH,
-    DFCS_CHECKED, DFCS_FLAT, DFCS_HOT, DFCS_INACTIVE, DFCS_MONO, DFCS_PUSHED, DFCS_SCROLLCOMBOBOX,
-    DFCS_SCROLLDOWN, DFCS_SCROLLLEFT, DFCS_SCROLLRIGHT, DFCS_SCROLLSIZEGRIP,
-    DFCS_SCROLLSIZEGRIPRIGHT, DFCS_SCROLLUP, DFCS_STATE, DRAW_EDGE_FLAGS, DRAWEDGE_FLAGS, FillRect,
-    GetObjectW, HBRUSH, HDC, LOGBRUSH, PATINVERT, PatBlt, SelectObject, SetBkColor, SetTextColor,
-    WindowFromDC,
+    COLOR_WINDOW, COLOR_WINDOWFRAME, DFC_BUTTON, DFC_SCROLL, DFC_TYPE, DFCS_ADJUSTRECT,
+    DFCS_BUTTONPUSH, DFCS_CHECKED, DFCS_FLAT, DFCS_HOT, DFCS_INACTIVE, DFCS_MONO, DFCS_PUSHED,
+    DFCS_SCROLLCOMBOBOX, DFCS_SCROLLDOWN, DFCS_SCROLLLEFT, DFCS_SCROLLRIGHT, DFCS_SCROLLSIZEGRIP,
+    DFCS_SCROLLSIZEGRIPRIGHT, DFCS_SCROLLUP, DFCS_STATE, DRAW_EDGE_FLAGS, DRAWEDGE_FLAGS, ERROR,
+    FillRect, GDI_REGION_TYPE, GetClipBox, GetObjectW, HBRUSH, HDC, LOGBRUSH, PATINVERT, PatBlt,
+    SelectObject, SetBkColor, SetTextColor, WindowFromDC,
 };
 use windows::Win32::System::LibraryLoader::{
     GetModuleHandleW, GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
@@ -30,9 +30,9 @@ use windows::Win32::System::SystemInformation::OSVERSIONINFOW;
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::Controls::{DRAWITEMSTRUCT, ODT_MENU};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CWPSTRUCT, CallNextHookEx, GetClassNameW, HHOOK, HMENU, MENUITEMINFOW, MFT_OWNERDRAW,
-    MIIM_FTYPE, SM_CYFIXEDFRAME, SetWindowsHookExW, UnhookWindowsHookEx, WH_CALLWNDPROC, WM_CREATE,
-    WM_DRAWITEM,
+    CWPSTRUCT, CallNextHookEx, GCLP_HBRBACKGROUND, GetClassLongPtrW, GetClassNameW, GetClientRect,
+    HHOOK, HMENU, MENUITEMINFOW, MFT_OWNERDRAW, MIIM_FTYPE, SM_CYFIXEDFRAME, SetWindowsHookExW,
+    UnhookWindowsHookEx, WH_CALLWNDPROC, WM_CREATE, WM_DRAWITEM, WM_ERASEBKGND,
 };
 use windows::core::{BOOL, Error, GUID, HRESULT, PCSTR, PCWSTR, Result, s, w};
 
@@ -85,6 +85,8 @@ type FnDrawFrameControl = unsafe extern "system" fn(
 ) -> BOOL;
 type FnFillRect = unsafe extern "system" fn(hdc: HDC, lprc: *const RECT, hbr: HBRUSH) -> i32;
 type FnInvertRect = unsafe extern "system" fn(hdc: HDC, lprc: *const RECT) -> BOOL;
+type FnDefWindowProcW =
+    unsafe extern "system" fn(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT;
 
 static HOOK_NT_OPEN_SECTION: OnceLock<RawDetour> = OnceLock::new();
 static HOOK_CO_CREATE_INSTANCE: OnceLock<RawDetour> = OnceLock::new();
@@ -99,6 +101,7 @@ static HOOK_DRAW_EDGE: OnceLock<RawDetour> = OnceLock::new();
 static HOOK_DRAW_FRAME_CONTROL: OnceLock<RawDetour> = OnceLock::new();
 static HOOK_FILL_RECT: OnceLock<RawDetour> = OnceLock::new();
 static HOOK_INVERT_RECT: OnceLock<RawDetour> = OnceLock::new();
+static HOOK_DEF_WINDOW_PROC_W: OnceLock<RawDetour> = OnceLock::new();
 
 static ORIG_GET_SYSTEM_METRICS_FOR_DPI: OnceLock<FnGetSystemMetricsForDpi> = OnceLock::new();
 
@@ -176,6 +179,12 @@ impl HookGuard {
             s!("InvertRect"),
             hooked_invert_rect as *const (),
             &HOOK_INVERT_RECT,
+        )?;
+        install_detour(
+            w!("user32.dll"),
+            s!("DefWindowProcW"),
+            hooked_def_window_proc_w as *const (),
+            &HOOK_DEF_WINDOW_PROC_W,
         )?;
         install_detour(
             w!("user32.dll"),
@@ -1281,4 +1290,77 @@ unsafe extern "system" fn hooked_invert_rect(hdc: HDC, lprc: *const RECT) -> BOO
     }
 
     FALSE
+}
+
+/// Erases the dirty background region of `hdc` using a dark-mode brush mapped from
+/// the window class's `hbrBackground`.
+///
+/// Returns `Some(LRESULT(1))` if the background was successfully erased (indicating
+/// to Win32 that `WM_ERASEBKGND` is handled to prevent white flickering), or `None`
+/// to let default processing take over.
+fn erase_dark_background(hwnd: HWND, hdc: HDC) -> Option<LRESULT> {
+    const SYS_COLOR_COUNT: usize = 31;
+
+    let raw_hbr = unsafe { GetClassLongPtrW(hwnd, GCLP_HBRBACKGROUND) } as usize;
+    if raw_hbr == 0 {
+        return None;
+    }
+
+    // In Win32, when a window class is registered (`WNDCLASS(EX).hbrBackground`),
+    // developers can specify either a real `HBRUSH` handle or a standard system color.
+    //
+    // If a system color index is used, Windows convention requires it to be offset by +1
+    // (e.g., `(HBRUSH)(COLOR_WINDOW + 1)`). This is because `0` represents `NULL` (meaning
+    // the window handles its own background erasing), but the 0th system color index is
+    // valid (`COLOR_SCROLLBAR == 0`).
+    //
+    // Since we hooked `DefWindowProcW`, `win32k` has not yet unpacked this value. We query
+    // the raw class value directly via `GetClassLongPtrW`, so any value in the range [1, 31]
+    // is a biased system color index. We must manually subtract 1 to recover the true
+    // `COLOR_*` index before requesting its dark-mode counterpart.
+    if !(1..=SYS_COLOR_COUNT).contains(&raw_hbr) {
+        return None;
+    }
+    let dark_brush = theme::dark_sys_color_brush((raw_hbr - 1) as i32)?;
+
+    let mut rect = RECT::default();
+    // Path A (Patch exposed areas only):
+    // In modern DWM, top-level window overlaps are composited, but `GetClipBox` is still
+    // vital for newly exposed strips during RESIZING (WM_SIZE), scrolling, or child-control
+    // relayouts. Patching only this exposed dirty slice avoids violent full-window flickers.
+    let got_clip = unsafe { GetClipBox(hdc, &raw mut rect) } != GDI_REGION_TYPE(ERROR);
+    // Path B (Full repaint fallback):
+    // If we fail to spot the exposed slice, fall back to `GetClientRect` and paint the whole
+    // canvas blindly. If we can't even get the window bounds, the window is dead—bail out.
+    if !got_clip && unsafe { GetClientRect(hwnd, &raw mut rect) }.is_err() {
+        return None;
+    }
+
+    unsafe { FillRect(hdc, &raw const rect, dark_brush) };
+
+    Some(LRESULT(1))
+}
+
+/// Intercepts user32!DefWindowProcW during dark mode so `WM_ERASEBKGND` on system/shell child
+/// windows does not fall back to win32k's light-mode hbrBackground brushes.
+unsafe extern "system" fn hooked_def_window_proc_w(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    if msg == WM_ERASEBKGND
+        && theme::is_dark_mode()
+        && wparam.0 != 0
+        && let Some(result) = erase_dark_background(hwnd, HDC(wparam.0 as *mut _))
+    {
+        return result;
+    }
+
+    if let Some(detour) = HOOK_DEF_WINDOW_PROC_W.get() {
+        let original: FnDefWindowProcW = unsafe { std::mem::transmute(detour.trampoline()) };
+        return unsafe { original(hwnd, msg, wparam, lparam) };
+    }
+
+    LRESULT(0)
 }
