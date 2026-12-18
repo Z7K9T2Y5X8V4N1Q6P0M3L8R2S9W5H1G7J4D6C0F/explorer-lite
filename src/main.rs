@@ -95,6 +95,7 @@ pub struct AppController {
     last_backspace_at: Cell<Option<Instant>>,
     appearance: WindowAppearance,
     shell_browser_dark_mode: bool,
+    pending_theme_rebuild: bool,
     shown: bool,
 }
 
@@ -187,8 +188,102 @@ impl AppController {
         if is_navigating {
             return;
         }
+        if self.pending_theme_rebuild {
+            self.rebuild_shell_browser_if_needed(hwnd);
+            return;
+        }
         if let Some(pending) = self.pending_browse.take() {
             self.browse_or_defer(hwnd, pending);
+        }
+    }
+
+    fn rebuild_shell_browser_if_needed(&mut self, hwnd: HWND) {
+        let dark_mode = theme::is_dark_mode();
+        // Skip expensive ShellBrowser teardown and recreation if the effective dark mode state
+        // didn't actually change. This guards against two common false alarms:
+        // 1. Rapid flip-flops: User quickly toggled Dark -> Light -> Dark before the 300ms timer fired.
+        // 2. Unrelated theme events: Windows broadcasted an accent color / wallpaper theme change
+        //    that didn't alter the actual dark/light mode preference.
+        // Recreating IExplorerBrowser loses user scroll position/selection and causes content flicker,
+        // so avoid touching it unless absolutely necessary.
+        if self.shell_browser_dark_mode == dark_mode {
+            self.pending_theme_rebuild = false;
+            return;
+        }
+
+        // NOTE: Don't kill the browser while it's still busy loading a folder!
+        // (For example: a slow mechanical drive or network share that took longer than 300ms).
+        // Forcibly destroying it mid-flight would crash or trigger ERROR_BUSY on its background threads.
+        // Instead, bookmark `pending_theme_rebuild = true` and back off — as soon as loading finishes,
+        // `flush_pending_browse()` will automatically catch this bookmark and rebuild safely.
+        if self
+            .shell_browser
+            .as_ref()
+            .is_some_and(ShellBrowser::is_navigating)
+        {
+            self.pending_theme_rebuild = true;
+            return;
+        }
+        self.pending_theme_rebuild = false;
+
+        let Some(events) = self.events.clone() else {
+            return;
+        };
+        // Determine where the new browser should navigate to upon recreation:
+        // 1. Priority 1 (pending_browse): If the user clicked a folder right before the theme change
+        //    and navigation was deferred/in-flight, take it and finish that pending navigation.
+        // 2. Priority 2 (current_folder): Otherwise, preserve the current folder so the user stays
+        //    in place seamlessly.
+        //
+        // Note: Due to two-phase initialization, these fields are typed as Option. If neither is
+        // available (e.g. triggered during early startup before on_create finishes, or during shutdown),
+        // bail out defensively.
+        let Some(folder) = self
+            .pending_browse
+            .take()
+            .or_else(|| self.current_folder.clone())
+        else {
+            return;
+        };
+
+        let mut client_rect = RECT::default();
+        let rect = if unsafe { GetClientRect(hwnd, &raw mut client_rect).is_ok() } {
+            self.shell_browser_rect(
+                client_rect.right - client_rect.left,
+                client_rect.bottom - client_rect.top,
+            )
+        } else {
+            RECT::default()
+        };
+
+        // Why tear down and recreate instead of just calling BrowseToObject/Refresh?
+        // Because IExplorerBrowser is lazy: navigating to the same folder simply reuses the
+        // existing file view window (DirectUIHWND), which stubbornly holds onto the old palette
+        // it had when first created. Destroying and recreating it from scratch is currently the
+        // only clean, working approach we found to force it to pick up the new theme colors.
+        if let Some(mut old_browser) = self.shell_browser.take() {
+            old_browser.destroy();
+        }
+        match Self::create_shell_browser(hwnd, &rect, &events) {
+            Ok(new_browser) => {
+                self.shell_browser_dark_mode = dark_mode;
+                // A "lite" version of `browse_or_defer()` tailored specifically for this theme workaround:
+                // 1. Silent: We omit `play_navigation_sound()` because the user didn't initiate a folder
+                //    jump — triggering an audible click during a theme toggle would feel like a ghostly bug.
+                // 2. No pending queue: This is a brand-new browser instance with no prior work in flight,
+                //    so it cannot be in an ERROR_BUSY state.
+                if let Err(err) = new_browser.browse_to_item(&folder) {
+                    log::warn!("IExplorerBrowser::BrowseToObject failed on theme change: {err:?}");
+                } else {
+                    self.ignore_next_browse_echo = Some(folder.clone());
+                    self.current_folder = Some(folder.clone());
+                    self.appearance.update(hwnd, &folder);
+                }
+                self.shell_browser = Some(new_browser);
+            }
+            Err(err) => {
+                log::warn!("Failed to recreate ShellBrowser on theme change: {err:?}");
+            }
         }
     }
 
@@ -386,78 +481,7 @@ impl WindowHandler for AppController {
         unsafe {
             let _ = KillTimer(Some(hwnd), THEME_REBUILD_TIMER_ID);
         }
-
-        let dark_mode = theme::is_dark_mode();
-        // Skip expensive ShellBrowser teardown and recreation if the effective dark mode state
-        // didn't actually change. This guards against two common false alarms:
-        // 1. Rapid flip-flops: User quickly toggled Dark -> Light -> Dark before the 300ms timer fired.
-        // 2. Unrelated theme events: Windows broadcasted an accent color / wallpaper theme change
-        //    that didn't alter the actual dark/light mode preference.
-        // Recreating IExplorerBrowser loses user scroll position/selection and causes content flicker,
-        // so avoid touching it unless absolutely necessary.
-        if self.shell_browser_dark_mode == dark_mode {
-            return;
-        }
-
-        let Some(events) = self.events.clone() else {
-            return;
-        };
-        // Determine where the new browser should navigate to upon recreation:
-        // 1. Priority 1 (pending_browse): If the user clicked a folder right before the theme change
-        //    and navigation was deferred/in-flight, take it and finish that pending navigation.
-        // 2. Priority 2 (current_folder): Otherwise, preserve the current folder so the user stays
-        //    in place seamlessly.
-        //
-        // Note: Due to two-phase initialization, these fields are typed as Option. If neither is
-        // available (e.g. triggered during early startup before on_create finishes, or during shutdown),
-        // bail out defensively.
-        let Some(folder) = self
-            .pending_browse
-            .take()
-            .or_else(|| self.current_folder.clone())
-        else {
-            return;
-        };
-
-        let mut client_rect = RECT::default();
-        let rect = if unsafe { GetClientRect(hwnd, &raw mut client_rect).is_ok() } {
-            self.shell_browser_rect(
-                client_rect.right - client_rect.left,
-                client_rect.bottom - client_rect.top,
-            )
-        } else {
-            RECT::default()
-        };
-
-        // Why tear down and recreate instead of just calling BrowseToObject/Refresh?
-        // Because IExplorerBrowser is lazy: navigating to the same folder simply reuses the
-        // existing file view window (DirectUIHWND), which stubbornly holds onto the old palette
-        // it had when first created. Destroying and recreating it from scratch is currently the
-        // only clean, working approach we found to force it to pick up the new theme colors.
-        if let Some(mut old_browser) = self.shell_browser.take() {
-            old_browser.destroy();
-        }
-        match Self::create_shell_browser(hwnd, &rect, &events) {
-            Ok(new_browser) => {
-                self.shell_browser_dark_mode = dark_mode;
-                // A "lite" version of `browse_or_defer()` tailored specifically for this theme workaround:
-                // 1. Silent: We omit `play_navigation_sound()` because the user didn't initiate a folder
-                //    jump — triggering an audible click during a theme toggle would feel like a ghostly bug.
-                // 2. No pending queue: This is a brand-new browser instance with no prior work in flight,
-                //    so it cannot be in an ERROR_BUSY state.
-                if let Err(err) = new_browser.browse_to_item(&folder) {
-                    log::warn!("IExplorerBrowser::BrowseToObject failed on theme change: {err:?}");
-                } else {
-                    self.ignore_next_browse_echo = Some(folder.clone());
-                    self.current_folder = Some(folder.clone());
-                    self.appearance.update(hwnd, &folder);
-                }
-                self.shell_browser = Some(new_browser);
-            }
-            Err(err) => {
-                log::warn!("Failed to recreate ShellBrowser on theme change: {err:?}");
-            }
-        }
+        self.rebuild_shell_browser_if_needed(hwnd);
     }
 
     fn translate_accelerator(&self, hwnd: HWND, msg: &MSG) -> bool {
