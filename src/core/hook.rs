@@ -30,9 +30,10 @@ use windows::Win32::System::SystemInformation::OSVERSIONINFOW;
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::Controls::{DRAWITEMSTRUCT, ODT_MENU};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CWPSTRUCT, CallNextHookEx, GCLP_HBRBACKGROUND, GetClassLongPtrW, GetClassNameW, GetClientRect,
-    HHOOK, HMENU, MENUITEMINFOW, MFT_OWNERDRAW, MIIM_FTYPE, SM_CYFIXEDFRAME, SetWindowsHookExW,
-    UnhookWindowsHookEx, WH_CALLWNDPROC, WM_CREATE, WM_DRAWITEM, WM_ERASEBKGND,
+    CWPSTRUCT, CallNextHookEx, GA_ROOT, GCLP_HBRBACKGROUND, GetAncestor, GetClassLongPtrW,
+    GetClassNameW, GetClientRect, HHOOK, HMENU, MENUITEMINFOW, MFT_OWNERDRAW, MIIM_FTYPE,
+    SM_CYFIXEDFRAME, SetWindowsHookExW, UnhookWindowsHookEx, WH_CALLWNDPROC, WM_CREATE,
+    WM_DRAWITEM, WM_ERASEBKGND,
 };
 use windows::core::{BOOL, Error, GUID, HRESULT, PCSTR, PCWSTR, Result, s, w};
 
@@ -125,6 +126,7 @@ impl HookGuard {
     /// `GetSystemMetricsForDpi`, and DWM transitions).
     pub fn install() -> Result<Self> {
         theme::refresh_dark_mode_state();
+        theme::enable_dark_hooks_for_current_thread();
 
         install_detour(
             w!("ntdll.dll"),
@@ -230,6 +232,7 @@ impl HookGuard {
 
     /// Installs only the thread-local DWM transition suppression hook on the current thread.
     pub fn install_thread_msg_preprocess_hook() -> Result<Self> {
+        theme::enable_dark_hooks_for_current_thread();
         let wnd_msg_preprocess_hook = unsafe {
             SetWindowsHookExW(
                 WH_CALLWNDPROC,
@@ -634,7 +637,7 @@ unsafe extern "system" fn hooked_get_system_metrics_for_dpi(index: i32, dpi: u32
 /// or dialogs) asks Windows for a standard color or brush, we return our Classic Dark palette instead
 /// of the default light theme.
 unsafe extern "system" fn hooked_get_sys_color(index: i32) -> u32 {
-    if theme::is_dark_mode()
+    if theme::is_dark_mode_for_current_thread()
         && let Some(color) = theme::dark_sys_color(index)
     {
         return color;
@@ -648,7 +651,7 @@ unsafe extern "system" fn hooked_get_sys_color(index: i32) -> u32 {
     0
 }
 unsafe extern "system" fn hooked_get_sys_color_brush(index: i32) -> HBRUSH {
-    if theme::is_dark_mode()
+    if theme::is_dark_mode_for_current_thread()
         && let Some(brush) = theme::dark_sys_color_brush(index)
     {
         return brush;
@@ -662,7 +665,7 @@ unsafe extern "system" fn hooked_get_sys_color_brush(index: i32) -> HBRUSH {
     HBRUSH::default()
 }
 unsafe extern "system" fn hooked_get_theme_sys_color(htheme: isize, color_id: i32) -> u32 {
-    if theme::is_dark_mode()
+    if theme::is_dark_mode_for_current_thread()
         && let Some(color) = theme::dark_sys_color(color_id)
     {
         return color;
@@ -677,7 +680,7 @@ unsafe extern "system" fn hooked_get_theme_sys_color(htheme: isize, color_id: i3
 }
 
 unsafe extern "system" fn hooked_get_theme_sys_color_brush(htheme: isize, color_id: i32) -> HBRUSH {
-    if theme::is_dark_mode()
+    if theme::is_dark_mode_for_current_thread()
         && let Some(brush) = theme::dark_sys_color_brush(color_id)
     {
         return brush;
@@ -708,8 +711,9 @@ unsafe extern "system" fn hooked_draw_edge(
     edge: DRAWEDGE_FLAGS,
     grf_flags: DRAW_EDGE_FLAGS,
 ) -> BOOL {
-    if theme::is_dark_mode()
+    if theme::is_dark_mode_for_current_thread()
         && !hdc.is_invalid()
+        && !is_excluded_dialog_dc(hdc)
         && let Some(rect_ref) = unsafe { qrc.as_mut() }
         // Only handle normal rectangular borders; pass diagonal/non-standard shapes to native DrawEdge
         && (grf_flags & BF_DIAGONAL).0 == 0
@@ -763,8 +767,9 @@ unsafe extern "system" fn hooked_draw_frame_control(
     u_type: DFC_TYPE,
     u_state: DFCS_STATE,
 ) -> BOOL {
-    if theme::is_dark_mode()
+    if theme::is_dark_mode_for_current_thread()
         && !hdc.is_invalid()
+        && !is_excluded_dialog_dc(hdc)
         && let Some(rect_ref) = unsafe { lprc.as_mut() }
     {
         if u_type == DFC_BUTTON && (u_state & DFCS_BUTTONPUSH).0 != 0 {
@@ -1199,7 +1204,10 @@ fn draw_dark_scroll_control(hdc: HDC, rc: &mut RECT, u_state: DFCS_STATE) {
 /// Intercepts `user32!FillRect` during dark mode to replace `user32`'s internal
 /// `BS_PATTERN` dithered scrollbar-track brush (`gpsi->hbrGray`) with our dark `COLOR_SCROLLBAR` brush.
 unsafe extern "system" fn hooked_fill_rect(hdc: HDC, lprc: *const RECT, hbr: HBRUSH) -> i32 {
-    let brush = if theme::is_dark_mode() && !hbr.is_invalid() {
+    let brush = if theme::is_dark_mode_for_current_thread()
+        && !hbr.is_invalid()
+        && !is_excluded_dialog_dc(hdc)
+    {
         let mut lb = LOGBRUSH::default();
         let got = unsafe {
             GetObjectW(
@@ -1226,6 +1234,47 @@ unsafe extern "system" fn hooked_fill_rect(hdc: HDC, lprc: *const RECT, hbr: HBR
     }
 
     0
+}
+
+/// Returns `true` if `hwnd` belongs to a standalone native Win32 dialog (`#32770`, such as
+/// Shell Properties sheets or copy/delete prompts) that should keep standard light styling.
+///
+/// # Why inspect the top-level ancestor (`GA_ROOT`):
+/// 1. Catches child controls in system popups:
+///    Buttons and inputs only report `"Button"` or `"Edit"`. Tracing up to their top-level
+///    window exposes the `#32770` parent.
+/// 2. Prevents falsely excluding our own address bar:
+///    Our top address bar is internally an `#32770` dialog too, but because it is embedded
+///    inside our main window, its `GA_ROOT` resolves to `ExplorerLiteWClass` (not `#32770`),
+///    so it is not falsely excluded.
+fn is_excluded_dialog_window(hwnd: HWND) -> bool {
+    if hwnd.0.is_null() {
+        return false;
+    }
+
+    let root = unsafe { GetAncestor(hwnd, GA_ROOT) };
+    // Simply put, this catches the "bare canvas" during creation and teardown.
+    // When the dialog opens (before child controls exist) or closes (after children are unlinked),
+    // the parent-child chain can break, causing `GA_ROOT` to return NULL.
+    // Falling back to `hwnd` directly catches this bare `#32770` background, preventing our dark
+    // hooks from flashing a jarring black surface across a system popup that is meant to stay
+    // excluded in light mode during its brief creation or teardown moment.
+    let target = if root.0.is_null() { hwnd } else { root };
+
+    let mut cls = [0u16; 16];
+    let len = unsafe { GetClassNameW(target, &mut cls) } as usize;
+    let dialog_cls = w!("#32770");
+
+    len > 0 && &cls[..len] == unsafe { dialog_cls.as_wide() }
+}
+
+/// Returns `true` when `hdc` is associated with an excluded top-level Win32 dialog.
+fn is_excluded_dialog_dc(hdc: HDC) -> bool {
+    if hdc.is_invalid() {
+        return false;
+    }
+
+    is_excluded_dialog_window(unsafe { WindowFromDC(hdc) })
 }
 
 /// Returns `true` when `hdc` belongs to a Win32 `"ScrollBar"` control.
@@ -1268,8 +1317,9 @@ fn is_scrollbar_dc(hdc: HDC) -> bool {
 ///      └──> SelectObject(hdc, old_brush) returns the original brush & exits
 /// ```
 unsafe extern "system" fn hooked_invert_rect(hdc: HDC, lprc: *const RECT) -> BOOL {
-    if theme::is_dark_mode()
+    if theme::is_dark_mode_for_current_thread()
         && !hdc.is_invalid()
+        && !is_excluded_dialog_dc(hdc)
         && is_scrollbar_dc(hdc)
         && let Some(rc) = unsafe { lprc.as_ref() }
         && let Some(brush) = theme::dark_scroll_invert_brush()
@@ -1350,7 +1400,8 @@ unsafe extern "system" fn hooked_def_window_proc_w(
     lparam: LPARAM,
 ) -> LRESULT {
     if msg == WM_ERASEBKGND
-        && theme::is_dark_mode()
+        && theme::is_dark_mode_for_current_thread()
+        && !is_excluded_dialog_window(hwnd)
         && wparam.0 != 0
         && let Some(result) = erase_dark_background(hwnd, HDC(wparam.0 as *mut _))
     {
