@@ -4,19 +4,19 @@ use crate::core::theme;
 use crate::ui::dpi::{BASE_DPI, system_dpi, window_dpi};
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, RECT, TRUE, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    COLOR_WINDOW, FillRect, HBRUSH, HDC, RDW_ALLCHILDREN, RDW_ERASE, RDW_FRAME, RDW_INVALIDATE,
-    RDW_UPDATENOW, RedrawWindow,
+    COLOR_BTNFACE, COLOR_WINDOW, FillRect, HBRUSH, HDC, RDW_ALLCHILDREN, RDW_ERASE, RDW_FRAME,
+    RDW_INVALIDATE, RDW_UPDATENOW, RedrawWindow,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::WindowsProgramming::MulDiv;
 use windows::Win32::UI::WindowsAndMessaging::{
     CREATESTRUCTW, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, CreateWindowExW, DefWindowProcW,
-    DestroyWindow, DispatchMessageW, EnumChildWindows, GWLP_USERDATA, GetClientRect, GetMessageW,
-    GetWindowLongPtrW, HCURSOR, HICON, IsWindow, MINMAXINFO, MSG, PostQuitMessage,
-    RegisterClassExW, SendMessageW, SetWindowLongPtrW, TranslateMessage, WM_APP, WM_CLOSE,
-    WM_CREATE, WM_DESTROY, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_NCDESTROY, WM_SETTINGCHANGE,
-    WM_SIZE, WM_SYSCOLORCHANGE, WNDCLASSEXW, WS_CLIPCHILDREN, WS_EX_APPWINDOW, WS_EX_WINDOWEDGE,
-    WS_OVERLAPPEDWINDOW,
+    DestroyWindow, DispatchMessageW, EnumChildWindows, GCLP_HBRBACKGROUND, GWLP_USERDATA,
+    GetClientRect, GetMessageW, GetWindowLongPtrW, HCURSOR, HICON, IsWindow, MINMAXINFO, MSG,
+    PostQuitMessage, RegisterClassExW, SendMessageW, SetClassLongPtrW, SetWindowLongPtrW,
+    TranslateMessage, WM_APP, WM_CLOSE, WM_CREATE, WM_DESTROY, WM_ERASEBKGND, WM_GETMINMAXINFO,
+    WM_NCDESTROY, WM_SETTINGCHANGE, WM_SIZE, WM_SYSCOLORCHANGE, WM_THEMECHANGED, WM_TIMER,
+    WNDCLASSEXW, WS_CLIPCHILDREN, WS_EX_APPWINDOW, WS_EX_WINDOWEDGE, WS_OVERLAPPEDWINDOW,
 };
 use windows::core::{BOOL, PCWSTR, Result, w};
 
@@ -48,6 +48,12 @@ pub trait WindowHandler {
     /// Called when the window is about to be destroyed.
     fn on_destroy(&mut self, _hwnd: HWND) {}
 
+    /// Called when the system theme (`ImmersiveColorSet`) changes.
+    fn on_theme_changed(&mut self, _hwnd: HWND) {}
+
+    /// Called when a window timer (`WM_TIMER`) fires.
+    fn on_timer(&mut self, _hwnd: HWND, _timer_id: usize) {}
+
     /// Called by the message loop before `TranslateMessage`/`DispatchMessageW`.
     ///
     /// Return `true` if the message was consumed as an accelerator and should not be dispatched.
@@ -77,13 +83,7 @@ impl<H: WindowHandler + 'static> MainWindow<H> {
             hInstance: hinstance,
             hIcon: HICON::default(),
             hCursor: HCURSOR::default(),
-            hbrBackground: if theme::is_dark_mode()
-                && let Some(brush) = theme::dark_sys_color_brush(COLOR_WINDOW.0)
-            {
-                brush
-            } else {
-                HBRUSH((COLOR_WINDOW.0 + 1) as *mut _)
-            },
+            hbrBackground: class_background_brush(),
             lpszMenuName: PCWSTR::null(),
             lpszClassName: WINDOW_CLASS_NAME,
             hIconSm: HICON::default(),
@@ -221,13 +221,18 @@ impl<H: WindowHandler + 'static> MainWindow<H> {
                 }
                 WM_SETTINGCHANGE => {
                     if is_immersive_color_set_change(lparam) && theme::refresh_dark_mode_state() {
-                        refresh_window_theme(hwnd);
+                        refresh_window_theme(hwnd, lparam);
+                        handler.on_theme_changed(hwnd);
                     }
                 }
                 WM_SIZE => {
                     let width = (lparam.0 as i16) as i32;
                     let height = (lparam.0 >> 16) as i16 as i32;
                     handler.on_size(hwnd, width, height);
+                    return LRESULT(0);
+                }
+                WM_TIMER => {
+                    handler.on_timer(hwnd, wparam.0);
                     return LRESULT(0);
                 }
                 WM_CLOSE => {
@@ -267,6 +272,7 @@ impl<H: WindowHandler> Drop for MainWindow<H> {
     }
 }
 
+/// Returns `true` if `WM_SETTINGCHANGE` indicates a system dark/light theme switch (`ImmersiveColorSet`).
 fn is_immersive_color_set_change(lparam: LPARAM) -> bool {
     if lparam.0 == 0 {
         return false;
@@ -276,15 +282,41 @@ fn is_immersive_color_set_change(lparam: LPARAM) -> bool {
     unsafe { name.as_wide() == w!("ImmersiveColorSet").as_wide() }
 }
 
-fn refresh_window_theme(hwnd: HWND) {
-    unsafe extern "system" fn notify_child(child: HWND, _lparam: LPARAM) -> BOOL {
-        let _ = unsafe { SendMessageW(child, WM_SYSCOLORCHANGE, Some(WPARAM(0)), Some(LPARAM(0))) };
+fn class_background_brush() -> HBRUSH {
+    if theme::is_dark_mode()
+        && let Some(brush) = theme::dark_sys_color_brush(COLOR_BTNFACE.0)
+    {
+        brush
+    } else {
+        HBRUSH((COLOR_BTNFACE.0 + 1) as *mut _)
+    }
+}
+
+fn refresh_window_theme(hwnd: HWND, setting_lparam: LPARAM) {
+    unsafe extern "system" fn notify_child(child: HWND, lparam: LPARAM) -> BOOL {
+        unsafe {
+            let _ = SendMessageW(child, WM_SYSCOLORCHANGE, Some(WPARAM(0)), Some(LPARAM(0)));
+            let _ = SendMessageW(child, WM_THEMECHANGED, Some(WPARAM(0)), Some(LPARAM(0)));
+            // `WM_SETTINGCHANGE` relies on `lParam` to determine which specific setting has changed
+            // (in this case, pointing to "ImmersiveColorSet" for dark/light theme toggles).
+            // Forward the original `lparam` received from the system so child controls can recognize
+            // the theme change and refresh their appearance accordingly.
+            //
+            // "lParam: ...is a pointer to a string that indicates the area containing the system parameter that was changed."
+            // REF: https://learn.microsoft.com/en-us/windows/win32/winmsg/wm-settingchange#parameters
+            let _ = SendMessageW(child, WM_SETTINGCHANGE, Some(WPARAM(0)), Some(lparam));
+        }
 
         TRUE
     }
 
     unsafe {
-        let _ = EnumChildWindows(Some(hwnd), Some(notify_child), LPARAM(0));
+        SetClassLongPtrW(
+            hwnd,
+            GCLP_HBRBACKGROUND,
+            class_background_brush().0 as isize,
+        );
+        let _ = EnumChildWindows(Some(hwnd), Some(notify_child), setting_lparam);
         let _ = RedrawWindow(
             Some(hwnd),
             None,

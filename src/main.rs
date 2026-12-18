@@ -8,6 +8,7 @@ pub mod ui;
 
 use crate::core::com::OleGuard;
 use crate::core::hook::HookGuard;
+use crate::core::theme;
 use crate::shell::appearance::WindowAppearance;
 use crate::shell::browser::{ShellBrowser, default_launch_folder};
 use crate::shell::dialog::{AddressBar, WM_APP_DIALOG_CLOSED, WM_APP_LAYOUT, WM_APP_REFRESH};
@@ -26,13 +27,16 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::Shell::{IShellItem, SICHINT_CANONICAL};
 use windows::Win32::UI::WindowsAndMessaging::{
-    DestroyWindow, GetClientRect, MSG, PostMessageW, SHOW_WINDOW_CMD, ShowWindow, WM_APP, WM_CLOSE,
-    WM_KEYDOWN,
+    DestroyWindow, GetClientRect, KillTimer, MSG, PostMessageW, SHOW_WINDOW_CMD, SetTimer,
+    ShowWindow, WM_APP, WM_CLOSE, WM_KEYDOWN,
 };
 use windows::core::{AgileReference, BOOL, Result};
 
 const WM_APP_EVENT: u32 = WM_APP + 3;
+
 const BACKSPACE_COOLDOWN: Duration = Duration::from_millis(180);
+const THEME_REBUILD_TIMER_ID: usize = 1;
+const THEME_REBUILD_DELAY_MS: u32 = 300;
 
 /// High-level UI events routed to `AppController`.
 enum AppEvent {
@@ -90,25 +94,50 @@ pub struct AppController {
     ignore_next_browse_echo: Option<IShellItem>,
     last_backspace_at: Cell<Option<Instant>>,
     appearance: WindowAppearance,
+    shell_browser_dark_mode: bool,
     shown: bool,
 }
 
 impl AppController {
+    fn shell_browser_rect(&self, width: i32, height: i32) -> RECT {
+        let address_bar_height = self.address_bar.as_ref().map_or(0, AddressBar::height);
+        RECT {
+            left: 0,
+            top: address_bar_height,
+            right: width,
+            // Clamp bottom to at least address_bar_height. If the window is shrunk smaller than the
+            // address bar, bottom < top would yield a negative height (height <= 0), causing the
+            // native IExplorerBrowser view to glitch out or crash inside layout calculations.
+            bottom: height.max(address_bar_height),
+        }
+    }
+
+    fn create_shell_browser(hwnd: HWND, rect: &RECT, events: &EventQueue) -> Result<ShellBrowser> {
+        let shell_browser_events = events.clone();
+        let shell_browser_failed_events = events.clone();
+        ShellBrowser::new(
+            hwnd,
+            rect,
+            move |item| {
+                if let Ok(agile) = AgileReference::new(item).inspect_err(|err| {
+                    log::warn!("Failed to create AgileReference for ShellBrowser item: {err:?}");
+                }) {
+                    shell_browser_events.push(AppEvent::ShellBrowserNavigated(agile));
+                }
+            },
+            move || {
+                shell_browser_failed_events.push(AppEvent::ShellBrowserNavigationFailed);
+            },
+        )
+    }
+
     fn layout(&self, width: i32, height: i32) {
-        let address_bar_height = if let Some(address_bar) = self.address_bar.as_ref() {
+        if let Some(address_bar) = self.address_bar.as_ref() {
             address_bar.resize(width);
-            address_bar.height()
-        } else {
-            0
-        };
+        }
 
         if let Some(shell_browser) = self.shell_browser.as_ref() {
-            let rect = RECT {
-                left: 0,
-                top: address_bar_height,
-                right: width,
-                bottom: height.max(address_bar_height),
-            };
+            let rect = self.shell_browser_rect(width, height);
             if let Err(err) = shell_browser.set_rect(&rect) {
                 log::warn!("IExplorerBrowser::SetRect failed: {err:?}");
             }
@@ -225,26 +254,13 @@ impl WindowHandler for AppController {
         let client_rect = RECT::default();
         let events = EventQueue::new(hwnd);
 
-        let shell_browser_events = events.clone();
-        let shell_browser_failed_events = events.clone();
-        let shell_browser = ShellBrowser::new(
-            hwnd,
-            &client_rect,
-            move |item| {
-                if let Ok(agile) = AgileReference::new(item).inspect_err(|err| {
-                    log::warn!("Failed to create AgileReference for ShellBrowser item: {err:?}");
-                }) {
-                    shell_browser_events.push(AppEvent::ShellBrowserNavigated(agile));
-                }
-            },
-            move || {
-                shell_browser_failed_events.push(AppEvent::ShellBrowserNavigationFailed);
-            },
-        )?;
+        // Create ShellBrowser
+        let shell_browser = Self::create_shell_browser(hwnd, &client_rect, &events)?;
 
         let initial_folder = default_launch_folder()?;
         shell_browser.browse_to_item(&initial_folder)?;
 
+        // Create AddressBar
         let address_bar_events = events.clone();
         let address_bar = AddressBar::new(hwnd, &initial_folder, move |folder: &IShellItem| {
             if let Ok(agile) = AgileReference::new(folder).inspect_err(|err| {
@@ -257,6 +273,7 @@ impl WindowHandler for AppController {
         self.appearance.update(hwnd, &initial_folder);
         self.events = Some(events);
         self.shell_browser = Some(shell_browser);
+        self.shell_browser_dark_mode = theme::is_dark_mode();
         self.address_bar = Some(address_bar);
         self.ignore_next_browse_echo = Some(initial_folder.clone());
         self.current_folder = Some(initial_folder);
@@ -334,12 +351,113 @@ impl WindowHandler for AppController {
     }
 
     fn on_destroy(&mut self, hwnd: HWND) {
+        // Disarm any in-flight theme rebuild timer before teardown.
+        // If the user closes the window (e.g. Alt+F4) within the 300ms debounce window after a
+        // theme toggle, the timer would otherwise fire into a dying or dead controller, causing
+        // an access violation / crash.
+        unsafe {
+            let _ = KillTimer(Some(hwnd), THEME_REBUILD_TIMER_ID);
+        }
         if self.shown {
             save_window_placement(hwnd);
         }
         // Fallback cleanup: under normal exit, WM_APP_DIALOG_CLOSED already took the address bar.
         // This is just a safety net in case the window gets forcefully killed from outside.
         self.address_bar.take();
+    }
+
+    fn on_theme_changed(&mut self, hwnd: HWND) {
+        // Debounce rapid theme toggles so we never tear down and recreate `IExplorerBrowser`
+        // multiple times while its background COM worker threads are still initializing.
+        unsafe {
+            let _ = SetTimer(
+                Some(hwnd),
+                THEME_REBUILD_TIMER_ID,
+                THEME_REBUILD_DELAY_MS,
+                None,
+            );
+        }
+    }
+
+    fn on_timer(&mut self, hwnd: HWND, timer_id: usize) {
+        if timer_id != THEME_REBUILD_TIMER_ID {
+            return;
+        }
+        unsafe {
+            let _ = KillTimer(Some(hwnd), THEME_REBUILD_TIMER_ID);
+        }
+
+        let dark_mode = theme::is_dark_mode();
+        // Skip expensive ShellBrowser teardown and recreation if the effective dark mode state
+        // didn't actually change. This guards against two common false alarms:
+        // 1. Rapid flip-flops: User quickly toggled Dark -> Light -> Dark before the 300ms timer fired.
+        // 2. Unrelated theme events: Windows broadcasted an accent color / wallpaper theme change
+        //    that didn't alter the actual dark/light mode preference.
+        // Recreating IExplorerBrowser loses user scroll position/selection and causes content flicker,
+        // so avoid touching it unless absolutely necessary.
+        if self.shell_browser_dark_mode == dark_mode {
+            return;
+        }
+
+        let Some(events) = self.events.clone() else {
+            return;
+        };
+        // Determine where the new browser should navigate to upon recreation:
+        // 1. Priority 1 (pending_browse): If the user clicked a folder right before the theme change
+        //    and navigation was deferred/in-flight, take it and finish that pending navigation.
+        // 2. Priority 2 (current_folder): Otherwise, preserve the current folder so the user stays
+        //    in place seamlessly.
+        //
+        // Note: Due to two-phase initialization, these fields are typed as Option. If neither is
+        // available (e.g. triggered during early startup before on_create finishes, or during shutdown),
+        // bail out defensively.
+        let Some(folder) = self
+            .pending_browse
+            .take()
+            .or_else(|| self.current_folder.clone())
+        else {
+            return;
+        };
+
+        let mut client_rect = RECT::default();
+        let rect = if unsafe { GetClientRect(hwnd, &raw mut client_rect).is_ok() } {
+            self.shell_browser_rect(
+                client_rect.right - client_rect.left,
+                client_rect.bottom - client_rect.top,
+            )
+        } else {
+            RECT::default()
+        };
+
+        // Why tear down and recreate instead of just calling BrowseToObject/Refresh?
+        // Because IExplorerBrowser is lazy: navigating to the same folder simply reuses the
+        // existing file view window (DirectUIHWND), which stubbornly holds onto the old palette
+        // it had when first created. Destroying and recreating it from scratch is currently the
+        // only clean, working approach we found to force it to pick up the new theme colors.
+        if let Some(mut old_browser) = self.shell_browser.take() {
+            old_browser.destroy();
+        }
+        match Self::create_shell_browser(hwnd, &rect, &events) {
+            Ok(new_browser) => {
+                self.shell_browser_dark_mode = dark_mode;
+                // A "lite" version of `browse_or_defer()` tailored specifically for this theme workaround:
+                // 1. Silent: We omit `play_navigation_sound()` because the user didn't initiate a folder
+                //    jump — triggering an audible click during a theme toggle would feel like a ghostly bug.
+                // 2. No pending queue: This is a brand-new browser instance with no prior work in flight,
+                //    so it cannot be in an ERROR_BUSY state.
+                if let Err(err) = new_browser.browse_to_item(&folder) {
+                    log::warn!("IExplorerBrowser::BrowseToObject failed on theme change: {err:?}");
+                } else {
+                    self.ignore_next_browse_echo = Some(folder.clone());
+                    self.current_folder = Some(folder.clone());
+                    self.appearance.update(hwnd, &folder);
+                }
+                self.shell_browser = Some(new_browser);
+            }
+            Err(err) => {
+                log::warn!("Failed to recreate ShellBrowser on theme change: {err:?}");
+            }
+        }
     }
 
     fn translate_accelerator(&self, hwnd: HWND, msg: &MSG) -> bool {
