@@ -185,6 +185,18 @@ impl AppController {
             .shell_browser
             .as_ref()
             .is_some_and(ShellBrowser::is_navigating);
+        // # Guard against mid-flight reentrancy
+        //
+        // If an AddressBar jump or rapid user clicks arrive while the browser is still loading
+        // an earlier folder, `is_navigating` will legitimately be true.
+        //
+        // Returning here is completely safe and NEVER drops pending work:
+        // Even if 1000 rapid jump requests arrive mid-flight, they simply overwrite/coalesce into
+        // the single latest target in `pending_browse`. Crucially, because `pending_browse.take()`
+        // sits strictly downstream of this check, it hasn't been consumed yet — the final target
+        // stays safely locked in the "waiting room".
+        // As soon as the active navigation finishes (Complete or Failed), `is_navigating` flips
+        // to false, re-triggers this flush, and finally executes that 1000th request.
         if is_navigating {
             return;
         }
@@ -192,13 +204,20 @@ impl AppController {
             self.rebuild_shell_browser_if_needed(hwnd);
             return;
         }
+
+        // NOTE: The only extraction point for pending navigations:
+        // We only reach here once `is_navigating == false`, ensuring the final coalesced
+        // target (e.g. that 1000th click) is safely dispatched and taken, without collisions.
         if let Some(pending) = self.pending_browse.take() {
             self.browse_or_defer(hwnd, pending);
         }
     }
 
+    /// Recreates `ShellBrowser` after a theme change once no navigation is in flight.
+    ///
+    /// See `docs/theme-hot-switch.md` for the full debounced rebuild and navigation-gating flow.
     fn rebuild_shell_browser_if_needed(&mut self, hwnd: HWND) {
-        let dark_mode = theme::is_dark_mode();
+        let is_dark_mode = theme::is_dark_mode();
         // Skip expensive ShellBrowser teardown and recreation if the effective dark mode state
         // didn't actually change. This guards against two common false alarms:
         // 1. Rapid flip-flops: User quickly toggled Dark -> Light -> Dark before the 300ms timer fired.
@@ -206,7 +225,7 @@ impl AppController {
         //    that didn't alter the actual dark/light mode preference.
         // Recreating IExplorerBrowser loses user scroll position/selection and causes content flicker,
         // so avoid touching it unless absolutely necessary.
-        if self.shell_browser_dark_mode == dark_mode {
+        if self.shell_browser_dark_mode == is_dark_mode {
             self.pending_theme_rebuild = false;
             return;
         }
@@ -266,7 +285,7 @@ impl AppController {
         }
         match Self::create_shell_browser(hwnd, &rect, &events) {
             Ok(new_browser) => {
-                self.shell_browser_dark_mode = dark_mode;
+                self.shell_browser_dark_mode = is_dark_mode;
                 // A "lite" version of `browse_or_defer()` tailored specifically for this theme workaround:
                 // 1. Silent: We omit `play_navigation_sound()` because the user didn't initiate a folder
                 //    jump — triggering an audible click during a theme toggle would feel like a ghostly bug.
@@ -478,9 +497,8 @@ impl WindowHandler for AppController {
         if timer_id != THEME_REBUILD_TIMER_ID {
             return;
         }
-        unsafe {
-            let _ = KillTimer(Some(hwnd), THEME_REBUILD_TIMER_ID);
-        }
+
+        let _ = unsafe { KillTimer(Some(hwnd), THEME_REBUILD_TIMER_ID) };
         self.rebuild_shell_browser_if_needed(hwnd);
     }
 
