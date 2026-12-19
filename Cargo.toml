@@ -1,6 +1,6 @@
 [package]
 name = "explorer-lite"
-version = "0.2.9"
+version = "0.2.10"
 edition = "2024"
 description = "\"Native\" file manager for Windows"
 readme = "README.md"
@@ -8,6 +8,7 @@ repository = "https://github.com/Z7K9T2Y5X8V4N1Q6P0M3L8R2S9W5H1G7J4D6C0F/explore
 license = "MIT"
 
 [dependencies]
+bitflags = "2.13.2"
 env_logger = "0.11.12"
 log = "0.4.35"
 retour = { version = "0.3.1" }

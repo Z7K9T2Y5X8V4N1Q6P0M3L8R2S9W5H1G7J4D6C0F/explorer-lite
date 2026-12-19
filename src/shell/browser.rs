@@ -1,13 +1,12 @@
 //! Safe wrapper around Windows `IExplorerBrowser`.
 
 use crate::core::com::CoTaskMem;
+use crate::core::input::Modifiers;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use windows::Win32::Foundation::{E_ABORT, HWND, RECT, S_OK};
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
-use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetFocus, GetKeyState, VK_BACK, VK_CONTROL, VK_MENU, VK_SHIFT,
-};
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetFocus, VK_BACK};
 use windows::Win32::UI::Shell::Common::ITEMIDLIST;
 use windows::Win32::UI::Shell::{
     BHID_SFObject, EBO_ALWAYSNAVIGATE, EBO_NOBORDER, EBO_SHOWFRAMES, ExplorerBrowser,
@@ -208,15 +207,11 @@ impl ShellBrowser {
     /// and not inside an inline `Edit` control (such as `F2` rename).
     #[must_use]
     pub fn is_view_backspace(&self, msg: &MSG) -> bool {
-        let is_ctrl_pressed = unsafe { GetKeyState(VK_CONTROL.0 as i32) } < 0;
-        let is_alt_pressed = unsafe { GetKeyState(VK_MENU.0 as i32) } < 0;
-        let is_shift_pressed = unsafe { GetKeyState(VK_SHIFT.0 as i32) } < 0;
-
+        // Bail out unless it's a plain `Backspace` keydown
+        // (no Ctrl/Alt/Shift/Win).
         if msg.message != WM_KEYDOWN
             || msg.wParam.0 != VK_BACK.0 as usize
-            || is_ctrl_pressed
-            || is_alt_pressed
-            || is_shift_pressed
+            || !Modifiers::current().is_empty()
         {
             return false;
         }

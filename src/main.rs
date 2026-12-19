@@ -8,6 +8,7 @@ pub mod ui;
 
 use crate::core::com::OleGuard;
 use crate::core::hook::HookGuard;
+use crate::core::input::Modifiers;
 use crate::core::theme;
 use crate::shell::appearance::WindowAppearance;
 use crate::shell::browser::{ShellBrowser, default_launch_folder};
@@ -22,9 +23,7 @@ use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{ERROR_BUSY, FALSE, HWND, LPARAM, RECT, TRUE, WPARAM};
 use windows::Win32::Graphics::Dwm::{DWMWA_CLOAK, DwmFlush, DwmSetWindowAttribute};
 use windows::Win32::Graphics::Gdi::UpdateWindow;
-use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, VK_CONTROL, VK_F5, VK_MENU, VK_SHIFT, VK_W,
-};
+use windows::Win32::UI::Input::KeyboardAndMouse::{VK_F5, VK_W};
 use windows::Win32::UI::Shell::{IShellItem, SICHINT_CANONICAL};
 use windows::Win32::UI::WindowsAndMessaging::{
     DestroyWindow, GetClientRect, KillTimer, MSG, PostMessageW, SHOW_WINDOW_CMD, SetTimer,
@@ -504,18 +503,10 @@ impl WindowHandler for AppController {
 
     fn translate_accelerator(&self, hwnd: HWND, msg: &MSG) -> bool {
         if msg.message == WM_KEYDOWN {
-            // `GetKeyState` sets the highest bit (sign bit) to 1 when a key is pressed down.
-            // Because the highest bit is the sign bit, any number with that bit set becomes a negative value.
-            // So `< 0` simply checks if the key is currently held down.
-            let is_ctrl_pressed = unsafe { GetKeyState(VK_CONTROL.0 as i32) } < 0;
-            let is_alt_pressed = unsafe { GetKeyState(VK_MENU.0 as i32) } < 0;
-            let is_shift_pressed = unsafe { GetKeyState(VK_SHIFT.0 as i32) } < 0;
+            let mods = Modifiers::current();
 
-            if msg.wParam.0 == VK_F5.0 as usize
-                && !is_ctrl_pressed
-                && !is_alt_pressed
-                && !is_shift_pressed
-            {
+            // Plain `F5`: refresh the current view.
+            if msg.wParam.0 == VK_F5.0 as usize && mods.is_empty() {
                 if let Some(shell_browser) = self.shell_browser.as_ref()
                     && let Err(err) = shell_browser.refresh()
                 {
@@ -524,11 +515,8 @@ impl WindowHandler for AppController {
                 return true;
             }
 
-            if msg.wParam.0 == VK_W.0 as usize
-                && is_ctrl_pressed
-                && !is_alt_pressed
-                && !is_shift_pressed
-            {
+            // `Ctrl+W`: close the window.
+            if msg.wParam.0 == VK_W.0 as usize && mods == Modifiers::CTRL {
                 let _ = unsafe { PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0)) };
                 return true;
             }
