@@ -31,14 +31,15 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::{
     BN_CLICKED, DispatchMessageW, EndMenu, GW_CHILD, GW_HWNDNEXT, GWL_EXSTYLE, GWL_STYLE,
     GetClassNameW, GetClientRect, GetParent, GetWindow, GetWindowLongW, GetWindowRect, HWND_BOTTOM,
-    HWND_TOP, IDCANCEL, IDOK, IsWindowVisible, MSG, MoveWindow, MsgWaitForMultipleObjects,
-    PM_REMOVE, PeekMessageW, PostMessageW, PostQuitMessage, QS_ALLINPUT, STYLESTRUCT, SW_HIDE,
-    SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
-    SendMessageW, SetParent, SetWindowLongW, SetWindowPos, ShowWindow, TranslateMessage, WINDOWPOS,
-    WM_APP, WM_COMMAND, WM_ENABLE, WM_NCDESTROY, WM_NOTIFY, WM_QUIT, WM_SHOWWINDOW, WM_SIZE,
-    WM_STYLECHANGING, WM_WINDOWPOSCHANGED, WM_WINDOWPOSCHANGING, WS_CAPTION, WS_CHILD,
-    WS_CLIPSIBLINGS, WS_EX_CLIENTEDGE, WS_EX_DLGMODALFRAME, WS_EX_WINDOWEDGE, WS_MAXIMIZEBOX,
-    WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU, WS_THICKFRAME, WS_VISIBLE,
+    HWND_TOP, IDC_ARROW, IDCANCEL, IDOK, IsWindowVisible, LoadCursorW, MSG, MoveWindow,
+    MsgWaitForMultipleObjects, PM_REMOVE, PeekMessageW, PostMessageW, PostQuitMessage, QS_ALLINPUT,
+    STYLESTRUCT, SW_HIDE, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+    SWP_SHOWWINDOW, SendMessageW, SetCursor, SetParent, SetWindowLongW, SetWindowPos, ShowWindow,
+    TranslateMessage, WINDOWPOS, WM_APP, WM_COMMAND, WM_ENABLE, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
+    WM_NCDESTROY, WM_NOTIFY, WM_QUIT, WM_SETCURSOR, WM_SHOWWINDOW, WM_SIZE, WM_STYLECHANGING,
+    WM_WINDOWPOSCHANGED, WM_WINDOWPOSCHANGING, WS_CAPTION, WS_CHILD, WS_CLIPSIBLINGS,
+    WS_EX_CLIENTEDGE, WS_EX_DLGMODALFRAME, WS_EX_WINDOWEDGE, WS_MAXIMIZEBOX, WS_MINIMIZEBOX,
+    WS_POPUP, WS_SYSMENU, WS_THICKFRAME, WS_VISIBLE,
 };
 use windows::core::{AgileReference, Interface, Ref, Result, implement};
 
@@ -46,6 +47,7 @@ const SUBCLASS_ID: usize = 1;
 const FROZEN_CHILD_SUBCLASS_ID: usize = 2;
 const ADDRESS_BAND_SUBCLASS_ID: usize = 3;
 const DISABLED_CHILD_SUBCLASS_ID: usize = 4;
+const REBAR_SUBCLASS_ID: usize = 5;
 
 // Undocumented internal command ID emitted by `ExplorerFrame`'s `Address Band Root` toolbar for the Refresh button.
 const CMD_ADDRESS_BAR_REFRESH: u16 = 0x0066;
@@ -473,6 +475,7 @@ struct SubclassState {
     rebar_hwnd: HWND,
     top_hwnd: HWND,
     address_band_subclassed: bool,
+    rebar_subclassed: bool,
     last_rgn_height: i32,
 }
 
@@ -520,8 +523,11 @@ impl SubclassState {
     /// │    resolved handles in state permanently. This turns what would be an expensive,
     /// │    lag-inducing recursive search on every resize frame into a single pointer read.
     /// │
-    /// └── 5. Subclass Address Band:
-    ///      Hooks into "Address Band Root" to hijack the 0x0066 refresh button clicks.
+    /// ├── 5. Subclass Address Band:
+    /// │    Hooks into "Address Band Root" to hijack the 0x0066 refresh button clicks.
+    /// │
+    /// └── 6. Subclass ReBar:
+    ///      Hooks into "ReBarWindow32" to block drag-resizing between the address bar and search box.
     /// ```
     fn setup_address_bar(&mut self, dlg_hwnd: HWND) -> Option<(HWND, HWND)> {
         if self.rebar_hwnd.0.is_null() {
@@ -552,6 +558,20 @@ impl SubclassState {
             }
         {
             self.address_band_subclassed = true;
+        }
+
+        if !self.rebar_subclassed
+            && unsafe {
+                SetWindowSubclass(
+                    self.rebar_hwnd,
+                    Some(rebar_subclass_proc),
+                    REBAR_SUBCLASS_ID,
+                    0,
+                )
+                .as_bool()
+            }
+        {
+            self.rebar_subclassed = true;
         }
 
         Some((self.rebar_hwnd, self.top_hwnd))
@@ -754,6 +774,7 @@ impl IFileDialogEvents_Impl for DialogEvents_Impl {
                 rebar_hwnd: HWND::default(),
                 top_hwnd: HWND::default(),
                 address_band_subclassed: false,
+                rebar_subclassed: false,
                 last_rgn_height: -1,
             }));
             if !unsafe {
@@ -852,6 +873,40 @@ impl IFileDialogEvents_Impl for DialogEvents_Impl {
     ) -> Result<FDE_OVERWRITE_RESPONSE> {
         Ok(FDEOR_DEFAULT)
     }
+}
+
+/// Blocks `ExplorerFrame`'s custom drag-resize handler between the address bar and search box.
+///
+/// All bands already carry `RBBS_NOGRIPPER | RBBS_HIDETITLE`, so `RB_BEGINDRAG` / band styles do
+/// nothing here. Instead, the `SeparatorBand` gap is only 1px tall, so clicks fall straight onto
+/// the bare `ReBarWindow32` surface where `ExplorerFrame` handles drag-resizing manually.
+unsafe extern "system" fn rebar_subclass_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+    uid_subclass: usize,
+    _dw_ref_data: usize,
+) -> LRESULT {
+    match msg {
+        // Safe to swallow on the bare ReBar: all buttons, dropdowns, and edit boxes are child
+        // windows that receive their own mouse messages directly.
+        WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => return LRESULT(0),
+        // Only override the cursor when hovering directly over `ReBarWindow32` itself,
+        // leaving child controls (e.g., I-beam over address/search edits) untouched.
+        WM_SETCURSOR if wparam.0 == hwnd.0 as usize => {
+            if let Ok(cursor) = unsafe { LoadCursorW(None, IDC_ARROW) } {
+                unsafe { SetCursor(Some(cursor)) };
+            }
+            return LRESULT(1);
+        }
+        WM_NCDESTROY => unsafe {
+            let _ = RemoveWindowSubclass(hwnd, Some(rebar_subclass_proc), uid_subclass);
+        },
+        _ => {}
+    }
+
+    unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) }
 }
 
 unsafe extern "system" fn address_band_proc(
