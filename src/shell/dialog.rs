@@ -176,9 +176,36 @@ impl AddressBar {
     }
 
     /// Returns the current physical height of the `ReBarWindow32` address bar.
+    ///
+    /// # Call Frequency
+    /// Only invoked via `AppController::shell_browser_rect()` in three paths:
+    /// 1. Every `WM_SIZE` (`on_size` -> `layout` -> `shell_browser_rect` -> `AddressBar::height`):
+    ///    initial show, maximize/restore, and every frame while the user drag-resizes the window.
+    /// 2. Every `WM_APP_LAYOUT` (`on_app_message` -> `layout` -> `shell_browser_rect` -> `AddressBar::height`):
+    ///    - Once when the embedded dialog first finishes `SetParent` and attaches.
+    ///    - Whenever `ReBarWindow32` reports `RBN_HEIGHTCHANGE` (e.g., DPI or toolbar layout change).
+    /// 3. Once per system theme hot-switch rebuild (`on_theme_changed` -> `SetTimer(300ms)` ->
+    ///    `on_timer` -> `rebuild_shell_browser_if_needed` -> `shell_browser_rect` -> `AddressBar::height`),
+    ///    or via `flush_pending_browse` -> `rebuild_shell_browser_if_needed` if a navigation was in flight
+    ///    when the timer fired.
+    ///
+    /// Although `height()` itself runs frequently (especially during drag-resizing), once
+    /// `self.rebar_hwnd` is cached, every subsequent call is just an `AtomicUsize::load(Acquire)`
+    /// (`rebar_hwnd: Arc<AtomicUsize>`) plus a single `GetWindowRect` inside `measure_rebar_height()`.
     #[must_use]
     pub fn height(&self) -> i32 {
         let mut rebar = HWND(self.rebar_hwnd.load(Ordering::Acquire) as *mut _);
+        // NOTE: Cross-thread startup race fallback ("whoever gets here first caches it"):
+        // `OnFolderChange` stores `dlg_hwnd` first and then posts `WM_APP_LAYOUT` to the main
+        // thread, while `rebar_hwnd` is written on the STA thread via:
+        //   WM_WINDOWPOSCHANGED -> isolate_rebar_only() -> setup_address_bar() -> rebar_hwnd.store()
+        //
+        // Because both threads run concurrently, the STA thread may reach `setup_address_bar()`
+        // either before or after the main thread handles `WM_APP_LAYOUT`:
+        // - If the STA thread wins: `rebar_hwnd` is already cached; this branch is skipped.
+        // - If the STA thread is slower: `dlg_hwnd` is already valid while `rebar_hwnd` is still 0.
+        //   This branch finds `ReBarWindow32` itself and caches it so `height()` doesn't return 0
+        //   (which would let `ShellBrowser` overlap the address bar).
         if rebar.0.is_null() {
             let dlg_hwnd = self.hwnd();
             if !dlg_hwnd.0.is_null()
@@ -188,6 +215,7 @@ impl AddressBar {
                 rebar = found;
             }
         }
+
         measure_rebar_height(rebar)
     }
 
@@ -1128,6 +1156,7 @@ unsafe extern "system" fn dlg_subclass_proc(
                     wp.flags &= !(SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER);
                 }
             }
+            // -> WM_WINDOWPOSCHANGED
         }
         WM_WINDOWPOSCHANGED => {
             let res = unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) };
