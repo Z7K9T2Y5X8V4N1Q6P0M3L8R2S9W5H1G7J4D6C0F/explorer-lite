@@ -68,7 +68,7 @@ const WM_APP_ISOLATE: u32 = WM_APP + 14;
 /// Wraps an embedded `IFileOpenDialog` running on a dedicated STA thread, clipped down to its top `ReBarWindow32`.
 pub struct AddressBar {
     dlg_hwnd: Arc<AtomicUsize>,
-    rebar_hwnd: AtomicUsize,
+    rebar_hwnd: Arc<AtomicUsize>,
     last_width: AtomicI32,
     ignore_next_folder_echo: Arc<Mutex<Option<AgileReference<IShellItem>>>>,
     pending_folder: Arc<Mutex<Option<AgileReference<IShellItem>>>>,
@@ -94,29 +94,33 @@ impl AddressBar {
         on_folder_change: impl Fn(&IShellItem) + Send + Sync + 'static,
     ) -> Result<Self> {
         let host_hwnd_raw = host_hwnd.0 as usize;
+
         let initial_agile = AgileReference::new(initial_folder)?;
         let dlg_hwnd = Arc::new(AtomicUsize::new(0));
+        let rebar_hwnd = Arc::new(AtomicUsize::new(0));
         let ignore_next_folder_echo = Arc::new(Mutex::new(None));
         let pending_folder = Arc::new(Mutex::new(None));
         let init_signal = Arc::new(InitSignal::new()?);
 
         let thread_dlg_hwnd = dlg_hwnd.clone();
+        let thread_rebar_hwnd = rebar_hwnd.clone();
         let thread_ignore = ignore_next_folder_echo.clone();
         let thread_pending = pending_folder.clone();
         let thread_signal = init_signal.clone();
 
+        let events = DialogEvents {
+            host_hwnd: host_hwnd_raw,
+            dlg_hwnd: thread_dlg_hwnd,
+            rebar_hwnd: thread_rebar_hwnd,
+            ignore_next_folder_echo: thread_ignore,
+            pending_folder: thread_pending,
+            on_folder_change: Box::new(on_folder_change),
+        };
+
         let handle = std::thread::Builder::new()
             .name("address-bar-sta".into())
             .spawn(move || {
-                run_dialog_sta_thread(
-                    host_hwnd_raw,
-                    &initial_agile,
-                    thread_dlg_hwnd,
-                    thread_ignore,
-                    thread_pending,
-                    Box::new(on_folder_change),
-                    &thread_signal,
-                );
+                run_dialog_sta_thread(&initial_agile, events, &thread_signal);
             })
             .map_err(|_| windows::core::Error::from(E_FAIL))?;
 
@@ -127,7 +131,7 @@ impl AddressBar {
 
         Ok(Self {
             dlg_hwnd,
-            rebar_hwnd: AtomicUsize::new(0),
+            rebar_hwnd,
             last_width: AtomicI32::new(-1),
             ignore_next_folder_echo,
             pending_folder,
@@ -334,12 +338,8 @@ fn wait_for_init(signal: &InitSignal, thread_handle: HANDLE) -> Result<()> {
 }
 
 fn run_dialog_sta_thread(
-    host_hwnd_raw: usize,
     initial_agile: &AgileReference<IShellItem>,
-    dlg_hwnd: Arc<AtomicUsize>,
-    ignore_next_folder_echo: Arc<Mutex<Option<AgileReference<IShellItem>>>>,
-    pending_folder: Arc<Mutex<Option<AgileReference<IShellItem>>>>,
-    on_folder_change: Box<dyn Fn(&IShellItem) + Send + Sync>,
+    events: DialogEvents,
     init_signal: &InitSignal,
 ) {
     let _com = match ComGuard::new() {
@@ -351,6 +351,7 @@ fn run_dialog_sta_thread(
     };
     let _wnd_msg_preprocess_hook = HookGuard::install_thread_msg_preprocess_hook().ok();
 
+    let host_hwnd_raw = events.host_hwnd;
     let setup = (|| -> Result<(IFileOpenDialog, u32)> {
         let initial_folder = initial_agile.resolve()?;
         let dialog: IFileOpenDialog =
@@ -361,14 +362,7 @@ fn run_dialog_sta_thread(
             dialog.SetFolder(&initial_folder)?;
         }
 
-        let events: IFileDialogEvents = DialogEvents {
-            host_hwnd: host_hwnd_raw,
-            dlg_hwnd,
-            ignore_next_folder_echo,
-            pending_folder,
-            on_folder_change,
-        }
-        .into();
+        let events: IFileDialogEvents = events.into();
         let cookie = unsafe { dialog.Advise(&events)? };
 
         Ok((dialog, cookie))
@@ -472,7 +466,7 @@ struct SubclassState {
     dialog: IFileDialog,
     ignore_next_folder_echo: Arc<Mutex<Option<AgileReference<IShellItem>>>>,
     pending_folder: Arc<Mutex<Option<AgileReference<IShellItem>>>>,
-    rebar_hwnd: HWND,
+    rebar_hwnd: Arc<AtomicUsize>,
     top_hwnd: HWND,
     address_band_subclassed: bool,
     rebar_subclassed: bool,
@@ -529,9 +523,17 @@ impl SubclassState {
     /// └── 6. Subclass ReBar:
     ///      Hooks into "ReBarWindow32" to block drag-resizing between the address bar and search box.
     /// ```
+    fn rebar_hwnd(&self) -> HWND {
+        HWND(self.rebar_hwnd.load(Ordering::Acquire) as *mut _)
+    }
+
     fn setup_address_bar(&mut self, dlg_hwnd: HWND) -> Option<(HWND, HWND)> {
-        if self.rebar_hwnd.0.is_null() {
-            let rebar = find_child_by_class(dlg_hwnd, "ReBarWindow32")?;
+        let mut rebar = self.rebar_hwnd();
+        if self.top_hwnd.0.is_null() {
+            if rebar.0.is_null() {
+                rebar = find_child_by_class(dlg_hwnd, "ReBarWindow32")?;
+                self.rebar_hwnd.store(rebar.0 as usize, Ordering::Release);
+            }
             // Find the container right under dlg_hwnd that holds the rebar,
             // so we don't accidentally hide it along with the other controls.
             let mut top = rebar;
@@ -541,12 +543,11 @@ impl SubclassState {
                 }
                 top = parent;
             }
-            self.rebar_hwnd = rebar;
             self.top_hwnd = top;
         }
 
         if !self.address_band_subclassed
-            && let Some(addr_band) = find_child_by_class(self.rebar_hwnd, "Address Band Root")
+            && let Some(addr_band) = find_child_by_class(rebar, "Address Band Root")
             && unsafe {
                 SetWindowSubclass(
                     addr_band,
@@ -562,19 +563,13 @@ impl SubclassState {
 
         if !self.rebar_subclassed
             && unsafe {
-                SetWindowSubclass(
-                    self.rebar_hwnd,
-                    Some(rebar_subclass_proc),
-                    REBAR_SUBCLASS_ID,
-                    0,
-                )
-                .as_bool()
+                SetWindowSubclass(rebar, Some(rebar_subclass_proc), REBAR_SUBCLASS_ID, 0).as_bool()
             }
         {
             self.rebar_subclassed = true;
         }
 
-        Some((self.rebar_hwnd, self.top_hwnd))
+        Some((rebar, self.top_hwnd))
     }
 
     fn rebar_height(&mut self, dlg_hwnd: HWND) -> i32 {
@@ -715,6 +710,7 @@ fn disable_controls_outside(parent: HWND, top: HWND) {
 struct DialogEvents {
     host_hwnd: usize,
     dlg_hwnd: Arc<AtomicUsize>,
+    rebar_hwnd: Arc<AtomicUsize>,
     ignore_next_folder_echo: Arc<Mutex<Option<AgileReference<IShellItem>>>>,
     pending_folder: Arc<Mutex<Option<AgileReference<IShellItem>>>>,
     on_folder_change: Box<dyn Fn(&IShellItem) + Send + Sync>,
@@ -771,7 +767,7 @@ impl IFileDialogEvents_Impl for DialogEvents_Impl {
                 dialog: dialog.clone(),
                 ignore_next_folder_echo: self.ignore_next_folder_echo.clone(),
                 pending_folder: self.pending_folder.clone(),
-                rebar_hwnd: HWND::default(),
+                rebar_hwnd: self.rebar_hwnd.clone(),
                 top_hwnd: HWND::default(),
                 address_band_subclassed: false,
                 rebar_subclassed: false,
@@ -1051,8 +1047,9 @@ fn go_back_in_toolbar(state: &SubclassState) {
     //           - LPARAM: `toolbar` HWND
     //           The parent receives this and executes the native navigation history rewind!
     // ```
-    if !state.rebar_hwnd.0.is_null()
-        && let Some(travel_band) = find_child_by_class(state.rebar_hwnd, "TravelBand")
+    let rebar = state.rebar_hwnd();
+    if !rebar.0.is_null()
+        && let Some(travel_band) = find_child_by_class(rebar, "TravelBand")
         && let Some(toolbar) = find_child_by_class(travel_band, "ToolbarWindow32")
     {
         let mut tbbtn = TBBUTTON::default();
