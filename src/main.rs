@@ -26,7 +26,7 @@ use windows::Win32::Graphics::Gdi::UpdateWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{VK_F5, VK_W};
 use windows::Win32::UI::Shell::{IShellItem, SICHINT_CANONICAL};
 use windows::Win32::UI::WindowsAndMessaging::{
-    DestroyWindow, GetClientRect, KillTimer, MSG, PostMessageW, SHOW_WINDOW_CMD, SetTimer,
+    DestroyWindow, GetClientRect, KillTimer, MSG, PostMessageW, SHOW_WINDOW_CMD, SW_HIDE, SetTimer,
     ShowWindow, WM_APP, WM_CLOSE, WM_KEYDOWN,
 };
 use windows::core::{AgileReference, BOOL, Result};
@@ -83,6 +83,14 @@ impl EventQueue {
     }
 }
 
+#[derive(Default, PartialEq, Eq)]
+enum WindowState {
+    #[default]
+    Hidden,
+    Shown,
+    Closing,
+}
+
 /// Main application controller holding window and shell state.
 #[derive(Default)]
 pub struct AppController {
@@ -96,7 +104,7 @@ pub struct AppController {
     appearance: WindowAppearance,
     shell_browser_dark_mode: bool,
     pending_theme_rebuild: bool,
-    shown: bool,
+    window_state: WindowState,
 }
 
 impl AppController {
@@ -399,7 +407,20 @@ impl WindowHandler for AppController {
         self.layout(width, height);
     }
 
-    fn on_close(&mut self, _hwnd: HWND) -> bool {
+    fn on_close(&mut self, hwnd: HWND) -> bool {
+        // Save placement BEFORE hiding: once we call SW_HIDE, GetWindowPlacement records
+        // SW_HIDE instead of the real normal/maximized state. Transition to `Closing` so
+        // `on_destroy` won't save again after the window is hidden, and a stray `WM_APP_LAYOUT`
+        // can't re-show it.
+        if self.window_state != WindowState::Closing {
+            if self.window_state == WindowState::Shown {
+                save_window_placement(hwnd);
+            }
+            self.window_state = WindowState::Closing;
+        }
+        unsafe {
+            let _ = ShowWindow(hwnd, SW_HIDE);
+        }
         self.address_bar.as_ref().is_some_and(AddressBar::close)
     }
 
@@ -432,9 +453,28 @@ impl WindowHandler for AppController {
                 }
             }
             WM_APP_LAYOUT => {
+                // NOTE: Ignore any late `WM_APP_LAYOUT` posted by the background address bar thread
+                // after the window has already started closing:
+                //
+                // Without this guard:
+                //   on_close() sets `Closing` & hides window
+                //   -> late WM_APP_LAYOUT arrives
+                //   -> `== Hidden` is false (so `reveal_window()` won't pop it back up)
+                //   -> still falls through to `GetClientRect()` + `layout()` on a dying window
+                //      (wasted work, and any new code added below would also run during close)
+                //
+                // With this guard:
+                //   on_close() sets `Closing` & hides window
+                //   -> late WM_APP_LAYOUT arrives
+                //   -> hits `== Closing` -> returns immediately, doing nothing
+                if self.window_state == WindowState::Closing {
+                    return;
+                }
+
                 // Restore saved placement on the first layout pass while still hidden so
                 // controls can be laid out at the restored size before the window appears.
-                let initial_show_cmd = (!self.shown).then(|| restore_window_placement(hwnd));
+                let initial_show_cmd = (self.window_state == WindowState::Hidden)
+                    .then(|| restore_window_placement(hwnd));
 
                 // Layout controls while the window is still hidden.
                 //
@@ -446,7 +486,7 @@ impl WindowHandler for AppController {
                 }
 
                 if let Some(show_cmd) = initial_show_cmd {
-                    self.shown = true;
+                    self.window_state = WindowState::Shown;
                     reveal_window(hwnd, show_cmd);
                 }
             }
@@ -472,9 +512,16 @@ impl WindowHandler for AppController {
         unsafe {
             let _ = KillTimer(Some(hwnd), THEME_REBUILD_TIMER_ID);
         }
-        if self.shown {
+
+        // NOTE:
+        // This is a fallback save: normal closes (Close Button / Alt+F4 / Ctrl+W) already saved in `on_close`
+        // and transitioned to `Closing`. Keep this because some paths (e.g., direct `DestroyWindow`
+        // or abnormal teardown) skip `on_close` and jump straight here — without it,
+        // the user's window size and position would be lost.
+        if self.window_state == WindowState::Shown {
             save_window_placement(hwnd);
         }
+
         // Fallback cleanup: under normal exit, WM_APP_DIALOG_CLOSED already took the address bar.
         // This is just a safety net in case the window gets forcefully killed from outside.
         self.address_bar.take();

@@ -50,10 +50,12 @@ sequenceDiagram
     end
 
     rect rgb(255, 240, 240)
-        Note over Main,STA: Shutdown: Child-First Teardown Before DestroyWindow
-        Main->>Main: User triggers WM_CLOSE -> on_close() returns true (defer destroy)
-        Main-->>STA: address_bar.close() posts fake IDCANCEL to dlg_hwnd
-        STA->>STA: Modal loop sees IDCANCEL -> dialog.Show(None) returns
+        Note over Main,STA: Shutdown: Hide Instantly, Then Child-First Teardown
+        Main->>Main: User triggers WM_CLOSE -> on_close()
+        Main->>Main: Save placement (if Shown), set WindowState::Closing & ShowWindow(SW_HIDE)
+        Note over Main: Saves before hiding so GetWindowPlacement records<br/>the real showCmd; hides immediately for instant exit
+        Main-->>STA: address_bar.close() posts WM_APP_CLOSE to dlg_hwnd (returns true, defer destroy)
+        STA->>STA: Dismiss popup (EndMenu()) & unwind modal loop (IFileDialog -> IDCANCEL) -> dialog.Show(None) returns
         STA->>STA: Unadvise events & drop(dialog) while host_hwnd is still alive
         STA-->>Main: PostMessageW(host_hwnd, WM_APP_DIALOG_CLOSED) & exit thread
 
@@ -61,7 +63,7 @@ sequenceDiagram
         Main->>Main: address_bar.take() -> Drop calls handle.join() (blocks until STA thread exits)
         Main->>Main: shell_browser.destroy() tears down IExplorerBrowser
         Main->>Main: DestroyWindow(hwnd) -> triggers WM_DESTROY
-        Main->>Main: on_destroy() saves window placement -> PostQuitMessage(0)
+        Main->>Main: on_destroy() fallback save (if WindowState::Shown) -> PostQuitMessage(0)
     end
 ```
 
@@ -72,7 +74,7 @@ sequenceDiagram
 1. **Why `WM_APP_LAYOUT` lays out controls before `reveal_window` (and why `reveal_window` cloaks the window)**:
    Even though `ShowWindow` triggers `WM_SIZE`, laying out both controls while the host window is still hidden ensures they already have the restored placement and exact child bounds before the window is revealed. Wrapping `ShowWindow` + `UpdateWindow` + `DwmFlush` inside `DWMWA_CLOAK` ensures DWM does not present the unpainted initial surface before the first synchronous `WM_PAINT` completes, eliminating the startup white flash.
 2. **Why `WM_CLOSE` does not call `DestroyWindow` directly**:
-   The `IFileOpenDialog` child window lives on the `"address-bar-sta"` thread. Destroying `host_hwnd` while `dialog.Show(None)` is still running would leave the child dialog with a dangling parent. Instead, `on_close()` posts `IDCANCEL` to unwind the modal loop, waits for `WM_APP_DIALOG_CLOSED`, joins the STA thread, tears down `ShellBrowser`, and only then calls `DestroyWindow(hwnd)`.
+   The `IFileOpenDialog` child window lives on the `"address-bar-sta"` thread. Destroying `host_hwnd` while `dialog.Show(None)` is still running would leave the child dialog with a dangling parent. Instead, `on_close()` saves placement while visible, sets `WindowState::Closing`, hides the window immediately via `ShowWindow(SW_HIDE)` for instant visual exit, posts `WM_APP_CLOSE` to unwind the modal loop, waits for `WM_APP_DIALOG_CLOSED`, joins the STA thread, tears down `ShellBrowser`, and only then calls `DestroyWindow(hwnd)`.
 3. **Why `wait_for_init()` pumps UI messages instead of a plain sleep/wait**:
    Inside [`wait_for_init`](../src/shell/dialog.rs#L292), the main thread waits with `MsgWaitForMultipleObjects(..., QS_ALLINPUT)` and pumps `PeekMessageW` / `DispatchMessageW` instead of sleeping. If COM initialization on the STA thread sends a `SendMessage` to `host_hwnd`, Windows pauses the STA thread until `host_hwnd` (on the main thread) handles that message and replies:
 
