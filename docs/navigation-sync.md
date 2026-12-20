@@ -22,15 +22,15 @@ sequenceDiagram
     participant STA as AddressBar STA Thread<br/>(IFileDialog)
 
     rect rgb(235, 245, 255)
-        Note over User,STA: Route 1: Navigation from Address Bar (Path / Breadcrumb / Backspace in View)
-        opt Backspace pressed in IShellView (translate_accelerator)
-            User->>Main: Tap or hold Backspace
-            Main->>Main: Check BACKSPACE_COOLDOWN (180ms) && !is_navigating()
-            Main->>STA: PostMessageW(WM_APP_GO_BACK)
-            STA->>STA: go_back_in_toolbar() -> WM_COMMAND
+        Note over User,STA: Route 1: Navigation from Address Bar (Path / Breadcrumb / Backspace & Alt+Arrows in View)
+        opt Backspace or Alt+Left/Right/Up pressed in IShellView (translate_accelerator)
+            User->>Main: Tap or hold Backspace / Alt+Left/Right/Up
+            Main->>Main: Check NAV_KEY_COOLDOWN (180ms) && !is_navigating()
+            Main->>STA: PostMessageW(WM_APP_GO_BACK / _FORWARD / _UP)
+            STA->>STA: click_toolbar_button() -> WM_COMMAND
         end
 
-        User->>STA: Type path / click breadcrumb (or handle WM_APP_GO_BACK)
+        User->>STA: Type path / click breadcrumb (or handle WM_APP_GO_*)
         STA->>STA: DialogEvents::OnFolderChange() fires
         STA->>Queue: Push AddressBarNavigated(folder) + post WM_APP_EVENT
 
@@ -116,20 +116,20 @@ To prevent this, [`ShellBrowser`](../src/shell/browser.rs) tracks in-flight navi
 
 ---
 
-### 3. Why `180ms` `BACKSPACE_COOLDOWN` Is Needed Even With `is_navigating()`
+### 3. Why `180ms` `NAV_KEY_COOLDOWN` Is Needed Even With `is_navigating()`
 
-A natural question is: _"If `!shell_browser.is_navigating()` already blocks Backspace while a folder is loading, why add a `180ms` cooldown at all?"_
+A natural question is: _"If `!shell_browser.is_navigating()` already blocks navigation shortcuts while a folder is loading, why add a `180ms` cooldown at all?"_
 
 The answer is the **async dispatch gap across threads**. Walking through a concrete timeline shows what happens without it:
 
-- **t = 0 ms**: You press `Backspace` in the file view. `translate_accelerator` runs on the main thread and calls `address_bar.go_back()`, which only posts `WM_APP_GO_BACK` to the **AddressBar STA thread**. At this moment, `IExplorerBrowser` on the main thread **has not started navigating yet**, so `shell_browser.is_navigating()` is still `false`.
-- **t = 1–15 ms (the async gap)**: The message is still in flight — the STA thread wakes up, triggers the toolbar Back button (`WM_COMMAND`), fires `OnFolderChange`, pushes `AddressBarNavigated` into `EventQueue`, and posts `WM_APP_EVENT` back to the main thread. Only when `drain_events` finally calls `BrowseToObject` does `is_navigating()` flip to `true`.
-- **What goes wrong without a cooldown**: If you **hold down `Backspace`** (Windows auto-repeats `WM_KEYDOWN` roughly every 30ms) or tap furiously, several `WM_APP_GO_BACK` messages get queued into the STA thread during that 1–15ms window while `is_navigating()` is still `false`, causing the address bar to jump back multiple levels out of control.
+- **t = 0 ms**: You press `Backspace` or `Alt+Left/Right/Up` in the file view. `translate_accelerator` runs on the main thread and calls `address_bar.go_back()`, `go_forward()`, or `go_up()`, which only posts `WM_APP_GO_BACK` / `WM_APP_GO_FORWARD` / `WM_APP_GO_UP` to the **AddressBar STA thread**. At this moment, `IExplorerBrowser` on the main thread **has not started navigating yet**, so `shell_browser.is_navigating()` is still `false`.
+- **t = 1–15 ms (the async gap)**: The message is still in flight — the STA thread wakes up, triggers the matching toolbar button via `click_toolbar_button()` (`WM_COMMAND`), fires `OnFolderChange`, pushes `AddressBarNavigated` into `EventQueue`, and posts `WM_APP_EVENT` back to the main thread. Only when `drain_events` finally calls `BrowseToObject` does `is_navigating()` flip to `true`.
+- **What goes wrong without a cooldown**: If you **hold down `Backspace` or `Alt+Left/Right/Up`** (Windows auto-repeats `WM_KEYDOWN` / `WM_SYSKEYDOWN` roughly every 30ms) or tap furiously, several `WM_APP_GO_*` messages get queued into the STA thread during that 1–15ms window while `is_navigating()` is still `false`, causing the address bar to jump multiple levels out of control.
 
-With `BACKSPACE_COOLDOWN` (`180ms`, ~5 steps/sec max):
+With `NAV_KEY_COOLDOWN` (`180ms`, ~5 steps/sec max):
 
 - **Single press**: First press responds with **zero delay**.
-- **Rapid tapping or holding**: Extra keystrokes during the async gap are ignored by `go_back()`, while `translate_accelerator` still returns `true` so raw `VK_BACK` events never leak into the underlying list view.
+- **Rapid tapping or holding**: Extra keystrokes during the async gap are ignored, while `translate_accelerator` still returns `true` so raw `VK_BACK` / `Alt+Arrow` events never leak into the underlying list view.
 
 ---
 

@@ -11,7 +11,7 @@ use crate::core::hook::HookGuard;
 use crate::core::input::Modifiers;
 use crate::core::theme;
 use crate::shell::appearance::WindowAppearance;
-use crate::shell::browser::{ShellBrowser, default_launch_folder};
+use crate::shell::browser::{ShellBrowser, ViewNavAction, default_launch_folder};
 use crate::shell::dialog::{AddressBar, WM_APP_DIALOG_CLOSED, WM_APP_LAYOUT, WM_APP_REFRESH};
 use crate::shell::sound::play_navigation_sound;
 use crate::ui::placement::{restore_window_placement, save_window_placement};
@@ -33,7 +33,8 @@ use windows::core::{AgileReference, BOOL, Result};
 
 const WM_APP_EVENT: u32 = WM_APP + 3;
 
-const BACKSPACE_COOLDOWN: Duration = Duration::from_millis(180);
+const NAV_KEY_COOLDOWN: Duration = Duration::from_millis(180);
+
 const THEME_REBUILD_TIMER_ID: usize = 1;
 const THEME_REBUILD_DELAY_MS: u32 = 300;
 
@@ -91,7 +92,7 @@ pub struct AppController {
     current_folder: Option<IShellItem>,
     pending_browse: Option<IShellItem>,
     ignore_next_browse_echo: Option<IShellItem>,
-    last_backspace_at: Cell<Option<Instant>>,
+    nav_cooldown_timer: Cell<Option<Instant>>,
     appearance: WindowAppearance,
     shell_browser_dark_mode: bool,
     pending_theme_rebuild: bool,
@@ -504,7 +505,6 @@ impl WindowHandler for AppController {
     fn translate_accelerator(&self, hwnd: HWND, msg: &MSG) -> bool {
         if msg.message == WM_KEYDOWN {
             let mods = Modifiers::current();
-
             // Plain `F5`: refresh the current view.
             if msg.wParam.0 == VK_F5.0 as usize && mods.is_empty() {
                 if let Some(shell_browser) = self.shell_browser.as_ref()
@@ -523,27 +523,34 @@ impl WindowHandler for AppController {
         }
 
         if let Some(shell_browser) = self.shell_browser.as_ref() {
+            // Built-in `IShellView` accelerators (e.g., `Ctrl+C/V`, `Delete`, `F2`).
             if shell_browser.translate_accelerator(msg) {
                 return true;
             }
-            if shell_browser.is_view_backspace(msg) {
-                // # Throttle Backspace repeat-rate
+
+            // `Backspace` / `Alt+Left/Right/Up`: navigate file view via AddressBar.
+            if let Some(action) = shell_browser.view_nav_action(msg) {
+                // # Throttle navigation shortcut repeat-rate
                 //
-                // Holding down the key triggers rapid auto-repeat keystrokes every ~30ms.
+                // Holding down Backspace / Alt+Arrow triggers rapid auto-repeat keystrokes every ~30ms.
                 // Check if (now - last_press >= 180ms) or first press:
-                // - If < 180ms: drop the key to prevent leaping back multiple history levels at once.
-                // - If >= 180ms: record timestamp and trigger back navigation.
+                // - If < 180ms: drop the key to prevent leaping multiple levels at once.
+                // - If >= 180ms: record timestamp and trigger navigation.
                 let now = Instant::now();
                 let cooldown_ok = self
-                    .last_backspace_at
+                    .nav_cooldown_timer
                     .get()
-                    .is_none_or(|prev| now.duration_since(prev) >= BACKSPACE_COOLDOWN);
+                    .is_none_or(|prev| now.duration_since(prev) >= NAV_KEY_COOLDOWN);
                 if cooldown_ok
                     && !shell_browser.is_navigating()
                     && let Some(address_bar) = self.address_bar.as_ref()
                 {
-                    self.last_backspace_at.set(Some(now));
-                    address_bar.go_back();
+                    self.nav_cooldown_timer.set(Some(now));
+                    match action {
+                        ViewNavAction::Back => address_bar.go_back(),
+                        ViewNavAction::Forward => address_bar.go_forward(),
+                        ViewNavAction::Up => address_bar.go_up(),
+                    }
                 }
                 return true;
             }

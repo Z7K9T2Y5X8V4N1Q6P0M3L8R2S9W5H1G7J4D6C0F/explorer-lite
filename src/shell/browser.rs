@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use windows::Win32::Foundation::{E_ABORT, HWND, RECT, S_OK};
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
-use windows::Win32::UI::Input::KeyboardAndMouse::{GetFocus, VK_BACK};
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetFocus, VK_BACK, VK_LEFT, VK_RIGHT, VK_UP};
 use windows::Win32::UI::Shell::Common::ITEMIDLIST;
 use windows::Win32::UI::Shell::{
     BHID_SFObject, EBO_ALWAYSNAVIGATE, EBO_NOBORDER, EBO_SHOWFRAMES, ExplorerBrowser,
@@ -32,6 +32,17 @@ const CONTROL_PANEL_GUIDS: [&[u8]; 2] = [
     b"26ee0668-a00a-44d7-9371-beb064c98683", // Control Panel (Category View)
     b"21ec2020-3aea-1069-a2dd-08002b30309d", // All Control Panel Items
 ];
+
+/// Navigation shortcut triggered from within the file view (`IShellView`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ViewNavAction {
+    /// `Backspace` or `Alt+Left`
+    Back,
+    /// `Alt+Right`
+    Forward,
+    /// `Alt+Up`
+    Up,
+}
 
 /// High-level wrapper managing the native `IExplorerBrowser` lifecycle.
 pub struct ShellBrowser {
@@ -203,24 +214,31 @@ impl ShellBrowser {
         hr == S_OK
     }
 
-    /// Returns `true` if `msg` is a plain `Backspace` keydown while focus is in `IShellView`
+    /// Returns the corresponding [`ViewNavAction`] if `msg` is a supported view navigation
+    /// shortcut (`Backspace`, `Alt+Left`, `Alt+Right`, or `Alt+Up`) while focus is in `IShellView`
     /// and not inside an inline `Edit` control (such as `F2` rename).
     #[must_use]
-    pub fn is_view_backspace(&self, msg: &MSG) -> bool {
-        // Bail out unless it's a plain `Backspace` keydown
-        // (no Ctrl/Alt/Shift/Win).
-        if msg.message != WM_KEYDOWN
-            || msg.wParam.0 != VK_BACK.0 as usize
-            || !Modifiers::current().is_empty()
-        {
-            return false;
-        }
+    pub fn view_nav_action(&self, msg: &MSG) -> Option<ViewNavAction> {
+        let mods = Modifiers::current();
+        let action = match msg.message {
+            WM_KEYDOWN if msg.wParam.0 == VK_BACK.0 as usize && mods.is_empty() => {
+                ViewNavAction::Back
+            }
+            // Windows sends `WM_SYSKEYDOWN` (not `WM_KEYDOWN`) whenever `Alt` is held down.
+            WM_SYSKEYDOWN if mods == Modifiers::ALT => match msg.wParam.0 {
+                vk if vk == VK_LEFT.0 as usize => ViewNavAction::Back,
+                vk if vk == VK_RIGHT.0 as usize => ViewNavAction::Forward,
+                vk if vk == VK_UP.0 as usize => ViewNavAction::Up,
+                _ => return None,
+            },
+            _ => return None,
+        };
 
         let view: IShellView = match unsafe { self.browser.GetCurrentView() } {
             Ok(v) => v,
             Err(err) => {
                 log::warn!("IExplorerBrowser::GetCurrentView failed: {err:?}");
-                return false;
+                return None;
             }
         };
 
@@ -228,14 +246,15 @@ impl ShellBrowser {
             Ok(h) => h,
             Err(err) => {
                 log::warn!("IShellView::GetWindow failed: {err:?}");
-                return false;
+                return None;
             }
         };
 
         let focused_hwnd = unsafe { GetFocus() };
-        !focused_hwnd.is_invalid()
+        let in_view = !focused_hwnd.is_invalid()
             && (focused_hwnd == view_hwnd || unsafe { IsChild(view_hwnd, focused_hwnd) }.as_bool())
-            && !is_edit_control(focused_hwnd)
+            && !is_edit_control(focused_hwnd);
+        in_view.then_some(action)
     }
 
     /// Explicitly tears down `IExplorerBrowser` while its host window is still alive.

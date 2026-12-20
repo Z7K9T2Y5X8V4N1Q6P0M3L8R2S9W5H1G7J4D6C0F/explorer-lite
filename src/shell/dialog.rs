@@ -61,9 +61,12 @@ pub const WM_APP_DIALOG_CLOSED: u32 = WM_APP + 5;
 
 const WM_APP_SET_FOLDER: u32 = WM_APP + 10;
 const WM_APP_RESIZE: u32 = WM_APP + 11;
-const WM_APP_GO_BACK: u32 = WM_APP + 12;
 const WM_APP_CLOSE: u32 = WM_APP + 13;
 const WM_APP_ISOLATE: u32 = WM_APP + 14;
+
+const WM_APP_GO_BACK: u32 = WM_APP + 12;
+const WM_APP_GO_FORWARD: u32 = WM_APP + 15;
+const WM_APP_GO_UP: u32 = WM_APP + 16;
 
 /// Wraps an embedded `IFileOpenDialog` running on a dedicated STA thread, clipped down to its top `ReBarWindow32`.
 pub struct AddressBar {
@@ -190,8 +193,9 @@ impl AddressBar {
     ///    when the timer fired.
     ///
     /// Although `height()` itself runs frequently (especially during drag-resizing), once
-    /// `self.rebar_hwnd` is cached, every subsequent call is just an `AtomicUsize::load(Acquire)`
-    /// (`rebar_hwnd: Arc<AtomicUsize>`) plus a single `GetWindowRect` inside `measure_rebar_height()`.
+    /// `self.rebar_hwnd` is cached (by `SubclassState::setup_address_bar()` on the STA thread
+    /// or the fallback branch below), every subsequent call is just an
+    /// `AtomicUsize::load(Acquire)` plus a single `GetWindowRect` inside `measure_rebar_height()`.
     #[must_use]
     pub fn height(&self) -> i32 {
         let mut rebar = HWND(self.rebar_hwnd.load(Ordering::Acquire) as *mut _);
@@ -221,9 +225,23 @@ impl AddressBar {
 
     /// Posts a request to trigger the native address bar Back toolbar button.
     pub fn go_back(&self) {
+        self.post_nav_action(WM_APP_GO_BACK);
+    }
+
+    /// Posts a request to trigger the native address bar Forward toolbar button.
+    pub fn go_forward(&self) {
+        self.post_nav_action(WM_APP_GO_FORWARD);
+    }
+
+    /// Posts a request to trigger the native address bar Up toolbar button.
+    pub fn go_up(&self) {
+        self.post_nav_action(WM_APP_GO_UP);
+    }
+
+    fn post_nav_action(&self, msg: u32) {
         let dlg_hwnd = self.hwnd();
         if !dlg_hwnd.0.is_null() {
-            let _ = unsafe { PostMessageW(Some(dlg_hwnd), WM_APP_GO_BACK, WPARAM(0), LPARAM(0)) };
+            let _ = unsafe { PostMessageW(Some(dlg_hwnd), msg, WPARAM(0), LPARAM(0)) };
         }
     }
 
@@ -1053,39 +1071,40 @@ unsafe extern "system" fn frozen_child_proc(
     unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) }
 }
 
-/// Emulates clicking the native address bar "Back" button via `TravelBand -> ToolbarWindow32`.
-fn go_back_in_toolbar(state: &SubclassState) {
+/// Emulates clicking a button inside a native address bar `ReBarWindow32` band toolbar
+/// (e.g. `TravelBand` index 0 = Back, index 1 = Forward; `UpBand` index 0 = Up).
+fn click_toolbar_button(state: &SubclassState, band_class: &str, index: usize) {
     // ```text
     // ├── 1. Locate Target Controls
-    // │    └──> TravelBand -> ToolbarWindow32 (holds the Back/Forward buttons)
+    // │    └──> {band_class} -> ToolbarWindow32
     // │
     // ├── 2. Clone Button Metadata via Synchronous Out-Parameter
-    // │    └──> SendMessageW(TB_GETBUTTON, index=0, &raw mut btn)
-    // │         Index 0 is the leftmost "Back" button. The toolbar copies its internal
-    // │         state (`fsState`) and undocumented command ID (`idCommand`) into our buffer.
+    // │    └──> SendMessageW(TB_GETBUTTON, index, &raw mut btn)
+    // │         The toolbar copies its internal state (`fsState`) and undocumented
+    // │         command ID (`idCommand`) into our buffer.
     // │
-    // ├── 3. Safety Guard (Prevent firing when grayed out)
+    // ├── 3. Enabled Check (Skip when grayed out)
     // │    └──> Check `(btn.fsState & TBSTATE_ENABLED) != 0`
-    // │         Only proceed if the Back button is actively clickable (history exists).
+    // │         Only proceed if the target button is actively clickable.
     // │
     // └── 4. Forge and Dispatch Native Command
     //      └──> Win32 controls report user interactions to their parent via `WM_COMMAND`.
     //           We query `GetParent(toolbar)` and post a matching `WM_COMMAND`:
     //           - WPARAM: stolen `btn.idCommand`
     //           - LPARAM: `toolbar` HWND
-    //           The parent receives this and executes the native navigation history rewind!
+    //           The parent receives this and executes the native navigation action!
     // ```
     let rebar = state.rebar_hwnd();
     if !rebar.0.is_null()
-        && let Some(travel_band) = find_child_by_class(rebar, "TravelBand")
-        && let Some(toolbar) = find_child_by_class(travel_band, "ToolbarWindow32")
+        && let Some(band) = find_child_by_class(rebar, band_class)
+        && let Some(toolbar) = find_child_by_class(band, "ToolbarWindow32")
     {
         let mut tbbtn = TBBUTTON::default();
         let ok = unsafe {
             SendMessageW(
                 toolbar,
                 TB_GETBUTTON,
-                Some(WPARAM(0)),
+                Some(WPARAM(index)),
                 Some(LPARAM((&raw mut tbbtn) as isize)),
             )
         };
@@ -1262,7 +1281,19 @@ unsafe extern "system" fn dlg_subclass_proc(
         }
         WM_APP_GO_BACK => {
             if let Some(state) = unsafe { (dw_ref_data as *mut SubclassState).as_mut() } {
-                go_back_in_toolbar(state);
+                click_toolbar_button(state, "TravelBand", 0);
+            }
+            return LRESULT(0);
+        }
+        WM_APP_GO_FORWARD => {
+            if let Some(state) = unsafe { (dw_ref_data as *mut SubclassState).as_mut() } {
+                click_toolbar_button(state, "TravelBand", 1);
+            }
+            return LRESULT(0);
+        }
+        WM_APP_GO_UP => {
+            if let Some(state) = unsafe { (dw_ref_data as *mut SubclassState).as_mut() } {
+                click_toolbar_button(state, "UpBand", 0);
             }
             return LRESULT(0);
         }
