@@ -4,8 +4,8 @@ use crate::core::theme;
 use crate::ui::dpi::{BASE_DPI, system_dpi, window_dpi};
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, RECT, TRUE, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    COLOR_BTNFACE, COLOR_WINDOW, FillRect, HBRUSH, HDC, RDW_ALLCHILDREN, RDW_ERASE, RDW_FRAME,
-    RDW_INVALIDATE, RDW_UPDATENOW, RedrawWindow,
+    COLOR_BTNFACE, FillRect, HBRUSH, HDC, RDW_ALLCHILDREN, RDW_ERASE, RDW_FRAME, RDW_INVALIDATE,
+    RDW_UPDATENOW, RedrawWindow,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::WindowsProgramming::MulDiv;
@@ -202,10 +202,15 @@ impl<H: WindowHandler + 'static> MainWindow<H> {
         let handler_ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut H };
         if let Some(handler) = unsafe { handler_ptr.as_mut() } {
             match msg {
+                // Handle dark-mode erases for uncovered main-window areas (e.g., top address bar
+                // strip before it attaches or during async resize lag).
+                // Shell child controls (IExplorerBrowser / file view) are covered separately by
+                // `hooked_def_window_proc_w` in `src/core/hook.rs`.
+                // (Light mode falls through to DefWindowProcW using `class_background_brush()`.)
                 WM_ERASEBKGND => {
                     if wparam.0 != 0
                         && theme::is_dark_mode()
-                        && let Some(brush) = theme::dark_sys_color_brush(COLOR_WINDOW.0)
+                        && let Some(brush) = theme::dark_sys_color_brush(COLOR_BTNFACE.0)
                     {
                         let mut rect = RECT::default();
                         if unsafe { GetClientRect(hwnd, &raw mut rect) }.is_ok() {
@@ -284,6 +289,8 @@ fn is_immersive_color_set_change(lparam: LPARAM) -> bool {
 
 fn class_background_brush() -> HBRUSH {
     if theme::is_dark_mode()
+        // Provides a real dark `HBRUSH` in dark mode (so `win32k` never flashes a light
+        // system brush before `WM_ERASEBKGND` runs).
         && let Some(brush) = theme::dark_sys_color_brush(COLOR_BTNFACE.0)
     {
         brush
