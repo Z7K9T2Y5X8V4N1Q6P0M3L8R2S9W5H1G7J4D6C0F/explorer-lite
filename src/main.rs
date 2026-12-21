@@ -474,7 +474,7 @@ impl WindowHandler for AppController {
                 // Restore saved placement on the first layout pass while still hidden so
                 // controls can be laid out at the restored size before the window appears.
                 let initial_show_cmd = (self.window_state == WindowState::Hidden)
-                    .then(|| restore_window_placement(hwnd));
+                    .then(|| restore_window_placement(hwnd, None));
 
                 // Layout controls while the window is still hidden.
                 //
