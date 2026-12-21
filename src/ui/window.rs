@@ -2,6 +2,7 @@
 
 use crate::core::theme;
 use crate::ui::dpi::{BASE_DPI, system_dpi, window_dpi};
+use std::cell::Cell;
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, RECT, TRUE, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     COLOR_BTNFACE, FillRect, HBRUSH, HDC, RDW_ALLCHILDREN, RDW_ERASE, RDW_FRAME, RDW_INVALIDATE,
@@ -26,6 +27,12 @@ const DEFAULT_WINDOW_WIDTH: i32 = 1139;
 const DEFAULT_WINDOW_HEIGHT: i32 = 600;
 const BASE_MIN_TRACK_WIDTH: i32 = 161;
 const BASE_MIN_TRACK_HEIGHT: i32 = 243;
+
+thread_local! {
+    /// Tracks the last theme polarity applied on the current window thread so every window
+    /// independently reacts to `WM_SETTINGCHANGE("ImmersiveColorSet")` in multi-window processes.
+    static WINDOW_DARK_MODE: Cell<Option<bool>> = const { Cell::new(None) };
+}
 
 /// Represents state and callbacks associated with a Win32 window.
 pub trait WindowHandler {
@@ -184,8 +191,14 @@ impl<H: WindowHandler + 'static> MainWindow<H> {
         if msg == WM_CREATE
             && let Some(create_struct) = unsafe { (lparam.0 as *const CREATESTRUCTW).as_ref() }
         {
-            let handler_ptr = create_struct.lpCreateParams.cast::<H>();
+            // Record this window thread's initial theme state so subsequent `WM_SETTINGCHANGE`
+            // broadcasts can accurately detect when the theme actually changes for this window.
+            WINDOW_DARK_MODE.with(|slot| slot.set(Some(theme::is_dark_mode())));
 
+            // Because `wnd_proc` is called across FFI, it can't capture our `handler` (e.g. `AppController`)
+            // directly. `MainWindow::create` passes the pointer in via `lpCreateParams`; stash it in
+            // `GWLP_USERDATA` here so later messages can pull it back out (cleared in `WM_NCDESTROY`).
+            let handler_ptr = create_struct.lpCreateParams.cast::<H>();
             unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, handler_ptr as isize) };
             if let Some(handler) = unsafe { handler_ptr.as_mut() }
                 && let Err(err) = handler.on_create(hwnd)
@@ -225,9 +238,48 @@ impl<H: WindowHandler + 'static> MainWindow<H> {
                     }
                 }
                 WM_SETTINGCHANGE => {
-                    if is_immersive_color_set_change(lparam) && theme::refresh_dark_mode_state() {
-                        refresh_window_theme(hwnd, lparam);
-                        handler.on_theme_changed(hwnd);
+                    // Handles system dark/light theme hot-switching:
+                    //
+                    // Why we need BOTH `DARK_MODE` (global) and `WINDOW_DARK_MODE` (per-thread):
+                    // - `DARK_MODE` tells painting hooks (`hook.rs`) what color the system is NOW.
+                    // - It does NOT tell each window whether THIS window has already repainted for it.
+                    // - Without `WINDOW_DARK_MODE`, we'd either:
+                    //   1. Trust `refresh_dark_mode_state()`'s return value -> in multi-window processes,
+                    //      the first window flips `DARK_MODE` and gets `true`, while later windows see the
+                    //      already-updated value, get `false`, and never refresh.
+                    //   2. Skip the check and refresh unconditionally -> duplicate broadcasts where
+                    //      dark/light mode did not actually change would flicker and needlessly
+                    //      rebuild `ShellBrowser`.
+                    //
+                    // ```text
+                    // WM_SETTINGCHANGE
+                    // ├── 1. is_immersive_color_set_change(lparam)?
+                    // │    └──> false -> ignore (unrelated change: font, locale, wallpaper, etc.)
+                    // │
+                    // ├── 2. theme::refresh_dark_mode_state()
+                    // │    └──> Reads `AppsUseLightTheme` and updates global `DARK_MODE` (return value ignored).
+                    // │
+                    // ├── 3. Check this window's own memo (`WINDOW_DARK_MODE`):
+                    // │    └──> `slot.replace(Some(current))` stores the new value and returns the OLD value.
+                    // │         Since `WM_CREATE` already saved the initial theme state, if `old != Some(current)`
+                    // │         then this window's theme definitely changed.
+                    // │         └──> false -> skip (already applied or duplicate broadcast)
+                    // │
+                    // └── 4. true -> apply new theme.
+                    // ```
+                    if is_immersive_color_set_change(lparam) {
+                        let _ = theme::refresh_dark_mode_state();
+
+                        let current = theme::is_dark_mode();
+                        let changed = WINDOW_DARK_MODE.with(|slot| {
+                            slot.replace(Some(current))
+                                                            // compare
+                                                            != Some(current)
+                        });
+                        if changed {
+                            refresh_window_theme(hwnd, lparam);
+                            handler.on_theme_changed(hwnd);
+                        }
                     }
                 }
                 WM_SIZE => {

@@ -10,7 +10,8 @@ Because `IShellView::Refresh()` and `BrowseToObject()` to the same folder reuse 
 
 ```mermaid
 flowchart TD
-    A["WM_SETTINGCHANGE (ImmersiveColorSet)"] --> B{"theme::refresh_dark_mode_state()"}
+    A["WM_SETTINGCHANGE (ImmersiveColorSet)"] --> B0["theme::refresh_dark_mode_state() (update global DARK_MODE)"]
+    B0 --> B{"WINDOW_DARK_MODE changed on this thread?"}
     B -- No --> Z1["Ignore"]
     B -- Yes --> C["refresh_window_theme(hwnd, lparam)"]
     C --> C1["Update GCLP_HBRBACKGROUND & forward WM_SYSCOLORCHANGE / WM_THEMECHANGED / WM_SETTINGCHANGE to children"]
@@ -36,9 +37,16 @@ flowchart TD
 
 ## Key Invariants
 
-1. **Why `ShellBrowser` must be recreated instead of refreshed**:
+1. **Why we need BOTH `DARK_MODE` (global) and `WINDOW_DARK_MODE` (per-thread)**:
+   - `DARK_MODE` tells painting hooks (`hook.rs`) what theme the system is using **now**.
+   - It does **not** track whether each individual window has already repainted for it.
+   - Without `WINDOW_DARK_MODE`, we would either:
+     - **Trust `refresh_dark_mode_state()`'s return value**: in multi-window processes, the first window flips `DARK_MODE` and gets `true`, while later windows see the already-updated value, get `false`, and never refresh.
+     - **Refresh unconditionally**: duplicate broadcasts where dark/light mode did not actually change would flicker and needlessly rebuild `ShellBrowser`.
+   - Storing each window thread's last applied state in `WINDOW_DARK_MODE` (initialized in `WM_CREATE`) lets every window check `old != Some(current)` on its own.
+2. **Why `ShellBrowser` must be recreated instead of refreshed**:
    `DirectUIHWND` caches `GetSysColor*` values when `IShellView` is created. Sending `WM_SYSCOLORCHANGE` / `WM_THEMECHANGED` / `WM_SETTINGCHANGE`, calling `IShellView::Refresh()`, or calling `BrowseToObject()` on the same folder all reuse the existing `IShellView` without rebuilding its palette.
-2. **Why `SetTimer` (300ms) debouncing is required**:
+3. **Why `SetTimer` (300ms) debouncing is required**:
    Rapidly toggling system themes fires back-to-back `WM_SETTINGCHANGE` events. Rapidly and repeatedly destroying and recreating `IExplorerBrowser` while its internal COM worker threads are mid-initialization can crash inside Windows shell DLLs. The timer collapses bursts and skips rebuilds when the user toggles back to the original theme.
-3. **Why `pending_theme_rebuild` gates on `!is_navigating()`**:
+4. **Why `pending_theme_rebuild` gates on `!is_navigating()`**:
    On slow disks or network folders where an async `BrowseToObject` takes longer than 300ms, `on_timer` must not destroy `IExplorerBrowser` mid-navigation. Deferring via `pending_theme_rebuild` until `flush_pending_browse()` guarantees teardown only happens in a quiescent state, while still honoring any queued `pending_browse` target.
