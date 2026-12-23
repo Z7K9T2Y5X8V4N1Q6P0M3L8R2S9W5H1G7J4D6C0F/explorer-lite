@@ -98,6 +98,7 @@ Both routes break the loop using explicit echo tokens (`ignore_next_browse_echo`
   - Imagine that during the ~10ms while that message is in flight, you quickly type `C:\Windows` in the address bar and press Enter. `IFileDialog` fires `OnFolderChange("C:\Windows")` _before_ processing `SetFolder("D:\Music")`.
   - If we only used a `bool` flag (`ignore_next_change = true`), that genuine user navigation to `C:\Windows` would be mistakenly swallowed as an echo, leaving the address bar at `C:\Windows` while the file view stays at `D:\Music`.
   - Storing the expected item in `ignore_next_folder_echo` and comparing via `SICHINT_CANONICAL` ensures `C:\Windows != D:\Music` is never swallowed, and only the matching `D:\Music` echo is suppressed.
+  - **"Show libraries" edge case**: with that Explorer option on, `IFileDialog::SetFolder("C:\Users\User\Pictures")` would redirect to `::{031E4825-...}\Pictures.library-ms`, which never equals the expected item and would be mistaken for a user navigation (the view jumps around). Instead of guessing library membership, the `AddressBar` STA thread opts in via `enable_hide_libraries_for_current_thread()`, and the `NtQueryValueKey` hook in [`hook.rs`](../src/core/hook.rs) answers `System.IsPinnedToNameSpaceTree = 0` for the Libraries CLSID on that thread only, so no redirect ever happens. Other threads (navigation tree, file view) still see the real setting.
 
 ---
 

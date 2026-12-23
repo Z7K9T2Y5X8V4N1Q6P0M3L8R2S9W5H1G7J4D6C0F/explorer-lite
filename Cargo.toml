@@ -1,6 +1,6 @@
 [package]
 name = "explorer-lite"
-version = "0.2.14"
+version = "0.2.15"
 edition = "2024"
 description = "\"Native\" file manager for Windows"
 readme = "README.md"
@@ -18,6 +18,8 @@ winreg = "0.56.0"
 version = "0.101.0"
 features = [
   "Wdk_Foundation",
+  "Wdk_System_Registry",
+  "Wdk_System_SystemServices",
   "Win32_Foundation",
   "Win32_Graphics_Dwm",
   "Win32_Graphics_Gdi",

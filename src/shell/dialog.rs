@@ -1,7 +1,7 @@
 //! Embedded `IFileOpenDialog` used as the top address bar.
 
 use crate::core::com::ComGuard;
-use crate::core::hook::HookGuard;
+use crate::core::hook::{HookGuard, enable_hide_libraries_for_current_thread};
 use crate::ui::dpi::{BASE_DPI, window_dpi};
 use std::os::windows::io::AsRawHandle;
 use std::sync::atomic::{AtomicI32, AtomicUsize, Ordering};
@@ -396,6 +396,8 @@ fn run_dialog_sta_thread(
         }
     };
     let _wnd_msg_preprocess_hook = HookGuard::install_thread_msg_preprocess_hook().ok();
+    // Keep `IFileDialog::SetFolder` from redirecting folders like Pictures to `.library-ms`.
+    enable_hide_libraries_for_current_thread();
 
     let host_hwnd_raw = events.host_hwnd;
     let setup = (|| -> Result<(IFileOpenDialog, u32)> {

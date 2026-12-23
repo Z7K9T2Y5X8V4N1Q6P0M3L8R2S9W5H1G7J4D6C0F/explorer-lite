@@ -411,21 +411,28 @@ fn is_control_panel(item: &IShellItem) -> bool {
 ///    Comparing `&[u16]` against ASCII `&[u8]` directly avoids all Rust heap allocations.
 ///
 /// ```text
-/// How the matching flow works (e.g. haystack = ::{26EE0668-...}, needle = 26ee0668-...):
+/// How the matching flow works (e.g. haystack = ::{26EE0668-a00a-44d7-9371-beb064c98683}, needle = 26ee0668-...):
 /// │
-/// ├── 1. windows(needle.len()) cuts 36-char chunks one step at a time
-/// │    └──> If haystack.len() < 36 (e.g. C:\Windows), it never enters -> returns false
+/// ├── 1. windows(needle.len()) holds a 36-char frame and shifts it right by 1 char each time
+/// │      (a GUID is 36 chars long):
+/// │      ├──> If haystack.len() < 36 (e.g. C:\Windows is only 10 chars), a 36-char GUID can't
+/// │      │    possibly fit inside — the loop runs 0 times and returns false.
+/// │      ├──> Window 0 (0..36): [::{26EE0668-a00a-44d7-9371-beb064c98]   -> mismatch, shift right 1
+/// │      ├──> Window 1 (1..37):  [:{26EE0668-a00a-44d7-9371-beb064c986]  -> mismatch, shift right 1
+/// │      ├──> Window 2 (2..38):   [{26EE0668-a00a-44d7-9371-beb064c9868] -> mismatch, shift right 1
+/// │      └──> Window 3 (3..39):    [26EE0668-a00a-44d7-9371-beb064c98683]-> match!
 /// │
-/// ├── 2. .any() drives the sliding window from left to right
-/// │    ├──> Window 0 (::{26EE...): .zip(needle) pairs 1:1, : != 2 -> .all() returns false
-/// │    │    └──> .any() gets false, telling windows to slide right by 1 slot
-/// │    ├──> Window 1 (:{26EE0...), Window 2 ({26EE06...) -> mismatch, keep sliding right
-/// │    └──> Window 3 (26EE0668-...): all 36 chars fit in u8 (try_from) and match needle
+/// ├── 2. .all() checks all 36 char pairs inside ONE frame:
+/// │      ├──> u8::try_from(ch): rejects non-ASCII chars (> 255, e.g. Chinese/emoji) -> false.
+/// │      │    (Passing this only means the char fits in a u8, not that it matches the GUID yet.)
+/// │      └──> .is_ok_and(|b| b.eq_ignore_ascii_case(&byte)): checks the char actually equals needle
+/// │           ignoring case (e.g. 'E' == 'e'). All 36 pairs must be true for .all() to return true.
 /// │
-/// └── 3. .all() returns true when all 36 pairs pass (non-ASCII > 255 fails try_from)
-///      └──> .any() immediately short-circuits and returns true (Control Panel matched)
+/// └── 3. .any() tries frames one by one (Window 0, 1, 2, 3...):
+///        └──> As soon as ANY single frame's .all() returns true (all 36 chars matched),
+///             .any() stops right away and returns true without checking the remaining frames.
 /// ```
-fn contains_ascii_ignore_case(haystack: &[u16], needle: &[u8]) -> bool {
+pub(crate) fn contains_ascii_ignore_case(haystack: &[u16], needle: &[u8]) -> bool {
     haystack.windows(needle.len()).any(|needle_len_wchar| {
         needle_len_wchar
             .iter()
