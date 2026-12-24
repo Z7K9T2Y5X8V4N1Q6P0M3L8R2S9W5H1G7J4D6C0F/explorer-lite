@@ -1,23 +1,61 @@
 # Cross-Thread Window & Dialog Lifecycle
 
-`explorer-lite` embeds an `IFileOpenDialog` ([`AddressBar`](../src/shell/dialog.rs)) inside a Win32 host window ([`MainWindow`](../src/ui/window.rs)) coordinated by [`AppController`](../src/main.rs).
+`explorer-lite` runs as a **single-process, multi-window** application:
 
-Because `IFileOpenDialog::Show()` blocks whatever thread it runs on inside its own modal message loop, running it on the main UI thread would freeze [`ShellBrowser`](../src/shell/browser.rs) keyboard accelerators (`Ctrl+C`, `Delete`, `F2`, etc.). Instead, `AddressBar` runs on a dedicated background STA thread (`"address-bar-sta"`), strips its popup borders, and reparents itself as a `WS_CHILD` control inside the hidden host window.
-
-The sequence diagram below illustrates how both threads coordinate during **Startup** (parallel initialization before revealing the window to minimize content flicker) and **Shutdown** (ordered teardown so the child dialog never outlives its parent `HWND`).
+- A **Coordinator Main Thread** holds the process-wide single-instance mutex (`Local\ExplorerLite.SingleInstance`) and manual-reset ready event (`Local\ExplorerLite.IpcReady`), installs process-wide Detour hooks once (`HookGuard::install()`), and owns a hidden `HWND_MESSAGE` IPC window (`ExplorerLiteIpcWClass`).
+- Each top-level window runs on its own dedicated **Window UI Thread** (`"explorer-lite-window-{id}"`) with its own `HookGuard::install_thread_msg_preprocess_hook()`, `OleGuard`, [`MainWindow`](../src/ui/window.rs), and [`AppController`](../src/main.rs).
+- Each window embeds an `IFileOpenDialog` ([`AddressBar`](../src/shell/dialog.rs)) running on a dedicated background **STA Thread** (`"address-bar-sta"`), because `IFileOpenDialog::Show()` blocks its thread inside a modal loop that would otherwise freeze [`ShellBrowser`](../src/shell/browser.rs) keyboard accelerators (`Ctrl+C`, `Delete`, `F2`, etc.).
 
 ---
 
-## Startup & Shutdown Flow
+## Single-Instance Process Reuse Flow
 
 ```mermaid
 sequenceDiagram
     autonumber
-    participant Main as Main Thread<br/>(MainWindow / AppController)
+    participant Launch as New Process Launch<br/>(explorer-lite.exe)
+    participant Coord as Coordinator Thread<br/>(ExplorerLiteIpcWClass)
+    participant Win as Window UI Thread<br/>("explorer-lite-window-{id}")
+
+    Launch->>Launch: CreateMutexW("Local\\ExplorerLite.SingleInstance")<br/>+ CreateEventW("Local\\ExplorerLite.IpcReady", manual-reset)
+    alt First instance (primary)
+        Launch->>Coord: HookGuard::install() once for process
+        Launch->>Coord: Create hidden HWND_MESSAGE IPC window
+        Coord->>Coord: signal_ipc_ready() (SetEvent)
+        Coord->>Win: spawn_window_thread() -> run_window_thread(..., cascade_step = None)
+        Coord->>Coord: Pump IPC messages until last window exits
+    else Already running (secondary)
+        Launch->>Launch: WaitForSingleObject(ready_event, 3000ms)
+        Launch->>Launch: FindWindowW("ExplorerLiteIpcWClass")
+        Launch->>Coord: AllowSetForegroundWindow(pid) + PostMessageW(WM_APP_NEW_WINDOW)
+        Launch->>Launch: Exit immediately (0)
+        Coord->>Win: spawn_window_thread() -> run_window_thread(..., cascade_step = Some(step))
+        Note right of Win: Cascaded diagonally if another window<br/>is already open#59; brought to foreground
+    end
+
+    Win-->>Coord: PostMessageW(WM_APP_WINDOW_EXITED, window_id)
+    Coord->>Coord: Remove & join exited window thread
+    opt threads.is_empty() (last window closed)
+        Coord->>Coord: DestroyWindow(ipc_hwnd) -> PostQuitMessage(0)
+        Coord->>Coord: Process exits cleanly
+    end
+```
+
+---
+
+## Per-Window Startup & Shutdown Flow
+
+The sequence diagram below illustrates how a single **Window UI Thread** and its **`AddressBar` STA Thread** coordinate during **Startup** (parallel initialization before revealing the window to minimize content flicker) and **Shutdown** (ordered teardown so the child dialog never outlives its parent `HWND`).
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant Main as Window UI Thread<br/>("explorer-lite-window-{id}" / AppController)
     participant STA as AddressBar STA Thread<br/>("address-bar-sta" / IFileOpenDialog)
 
     rect rgb(235, 245, 255)
         Note over Main,STA: Startup: Parallel Race & Meetup at WM_APP_LAYOUT
+        Main->>Main: install_thread_msg_preprocess_hook() + OleGuard::new()
         Main->>Main: MainWindow::create() -> CreateWindowExW (hidden, no WS_VISIBLE)
         Main->>Main: WM_CREATE -> on_create() creates ShellBrowser::new()
         Main->>STA: AddressBar::new() spawns "address-bar-sta" thread
@@ -29,7 +67,7 @@ sequenceDiagram
         STA-->>Main: init_signal.complete(Ok(())) -> unblocks wait_for_init()
         Note over Main,STA: AddressBar::new() returns (dlg_hwnd is still 0 at this point)
 
-        par Track A: Main Thread enters message loop immediately
+        par Track A: Window UI Thread enters message loop immediately
             Main->>Main: MainWindow::create() returns -> run_message_loop()
             Note right of Main: IShellView::TranslateAccelerator<br/>shortcuts are active immediately
         and Track B: STA Thread enters modal dialog loop
@@ -44,16 +82,16 @@ sequenceDiagram
         end
 
         Main->>Main: on_app_message(WM_APP_LAYOUT)
-        Main->>Main: Restore saved placement (while still hidden) & layout both controls (IExplorerBrowser + IFileOpenDialog)
-        Main->>Main: reveal_window(hwnd, show_cmd): DWMWA_CLOAK(TRUE) -> ShowWindow + UpdateWindow -> DwmFlush -> DWMWA_CLOAK(FALSE)
-        Note over Main,STA: Reveal window while cloaked across first paint to eliminate startup white flash
+        Main->>Main: restore_window_placement(hwnd, cascade_step) & layout both controls
+        Main->>Main: reveal_window(hwnd, show_cmd, bring_to_front): DWMWA_CLOAK(TRUE) -> ShowWindow + UpdateWindow -> DwmFlush -> DWMWA_CLOAK(FALSE)
+        Note over Main,STA: Reused windows also call SetForegroundWindow(hwnd) after uncloaking
     end
 
     rect rgb(255, 240, 240)
         Note over Main,STA: Shutdown: Hide Instantly, Then Child-First Teardown
         Main->>Main: User triggers WM_CLOSE -> on_close()
         Main->>Main: Save placement (if Shown), set WindowState::Closing & ShowWindow(SW_HIDE)
-        Note over Main: Saves before hiding so GetWindowPlacement records<br/>the real showCmd; hides immediately for instant exit
+        Note over Main: Saves before hiding so GetWindowPlacement records<br/>the real showCmd#59; hides immediately for instant exit
         Main-->>STA: address_bar.close() posts WM_APP_CLOSE to dlg_hwnd (returns true, defer destroy)
         STA->>STA: Dismiss popup (EndMenu()) & unwind modal loop (IFileDialog -> IDCANCEL) -> dialog.Show(None) returns
         STA->>STA: Unadvise events & drop(dialog) while host_hwnd is still alive
@@ -64,6 +102,7 @@ sequenceDiagram
         Main->>Main: shell_browser.destroy() tears down IExplorerBrowser
         Main->>Main: DestroyWindow(hwnd) -> triggers WM_DESTROY
         Main->>Main: on_destroy() fallback save (if WindowState::Shown) -> PostQuitMessage(0)
+        Main-->>Main: PostMessageW(ipc_hwnd, WM_APP_WINDOW_EXITED, window_id) & exit thread
     end
 ```
 
@@ -90,7 +129,7 @@ sequenceDiagram
 
     alt If Main Thread simply slept / blocked on WaitForSingleObject
         Main->>Main: Blocked without pumping queue (never replies)
-        STA--xMain: DEADLOCK: STA waits for reply; Main waits for init_signal
+        STA--xMain: DEADLOCK: STA waits for reply#59; Main waits for init_signal
     else Actual implementation: MsgWaitForMultipleObjects(..., QS_ALLINPUT)
         Main->>Main: PeekMessageW / DispatchMessageW delivers message to host_hwnd
         Main-->>STA: Returns reply from SendMessageW

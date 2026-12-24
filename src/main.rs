@@ -19,27 +19,33 @@ use crate::ui::window::{MainWindow, WindowHandler};
 use std::cell::Cell;
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, PoisonError};
+use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{
-    CloseHandle, ERROR_ALREADY_EXISTS, ERROR_BUSY, FALSE, GetLastError, HANDLE, HWND, LPARAM, RECT,
-    TRUE, WAIT_OBJECT_0, WPARAM,
+    CloseHandle, ERROR_ALREADY_EXISTS, ERROR_BUSY, FALSE, GetLastError, HANDLE, HINSTANCE, HWND,
+    LPARAM, LRESULT, RECT, TRUE, WAIT_OBJECT_0, WPARAM,
 };
 use windows::Win32::Graphics::Dwm::{DWMWA_CLOAK, DwmFlush, DwmSetWindowAttribute};
 use windows::Win32::Graphics::Gdi::UpdateWindow;
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::{
     CreateEventW, CreateMutexW, SetEvent, WaitForSingleObject,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{VK_F5, VK_W};
 use windows::Win32::UI::Shell::{IShellItem, SICHINT_CANONICAL};
 use windows::Win32::UI::WindowsAndMessaging::{
-    AllowSetForegroundWindow, DestroyWindow, FindWindowW, GetClientRect, GetWindowThreadProcessId,
-    KillTimer, MSG, PostMessageW, SHOW_WINDOW_CMD, SW_HIDE, SetTimer, ShowWindow, WM_APP, WM_CLOSE,
-    WM_KEYDOWN,
+    AllowSetForegroundWindow, CREATESTRUCTW, CreateWindowExW, DefWindowProcW, DestroyWindow,
+    DispatchMessageW, FindWindowW, GWLP_USERDATA, GetClientRect, GetMessageW, GetWindowLongPtrW,
+    GetWindowThreadProcessId, HWND_MESSAGE, KillTimer, MSG, PostMessageW, PostQuitMessage,
+    RegisterClassExW, SHOW_WINDOW_CMD, SW_HIDE, SetForegroundWindow, SetTimer, SetWindowLongPtrW,
+    ShowWindow, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_CLOSE, WM_CREATE, WM_KEYDOWN,
+    WM_NCDESTROY, WNDCLASSEXW,
 };
 use windows::core::{AgileReference, BOOL, PCWSTR, Result, w};
 
 const WM_APP_EVENT: u32 = WM_APP + 3;
 const WM_APP_NEW_WINDOW: u32 = WM_APP + 100;
+const WM_APP_WINDOW_EXITED: u32 = WM_APP + 101;
 
 const SINGLE_INSTANCE_MUTEX: PCWSTR =
     w!("Local\\ExplorerLite.SingleInstance.Z7K9T2Y5X8V4N1Q6P0M3L8R2S9W5H1G7J4D6C0F");
@@ -121,9 +127,17 @@ pub struct AppController {
     shell_browser_dark_mode: bool,
     pending_theme_rebuild: bool,
     window_state: WindowState,
+    cascade_step: Option<u32>,
 }
 
 impl AppController {
+    fn new(cascade_step: Option<u32>) -> Self {
+        Self {
+            cascade_step,
+            ..Self::default()
+        }
+    }
+
     fn shell_browser_rect(&self, width: i32, height: i32) -> RECT {
         let address_bar_height = self.address_bar.as_ref().map_or(0, AddressBar::height);
         RECT {
@@ -490,7 +504,7 @@ impl WindowHandler for AppController {
                 // Restore saved placement on the first layout pass while still hidden so
                 // controls can be laid out at the restored size before the window appears.
                 let initial_show_cmd = (self.window_state == WindowState::Hidden)
-                    .then(|| restore_window_placement(hwnd, None));
+                    .then(|| restore_window_placement(hwnd, self.cascade_step));
 
                 // Layout controls while the window is still hidden.
                 //
@@ -503,7 +517,7 @@ impl WindowHandler for AppController {
 
                 if let Some(show_cmd) = initial_show_cmd {
                     self.window_state = WindowState::Shown;
-                    reveal_window(hwnd, show_cmd);
+                    reveal_window(hwnd, show_cmd, self.cascade_step.is_some());
                 }
             }
             WM_APP_EVENT => {
@@ -669,7 +683,7 @@ impl WindowHandler for AppController {
 ///                                       └────────────────────► Fully painted dark UI
 ///                                                              appears instantaneously!
 /// ```
-fn reveal_window(hwnd: HWND, show_cmd: SHOW_WINDOW_CMD) {
+fn reveal_window(hwnd: HWND, show_cmd: SHOW_WINDOW_CMD, bring_to_front: bool) {
     unsafe {
         let cloaked = DwmSetWindowAttribute(
             hwnd,
@@ -690,6 +704,10 @@ fn reveal_window(hwnd: HWND, show_cmd: SHOW_WINDOW_CMD) {
                 std::ptr::from_ref(&FALSE).cast(),
                 size_of::<BOOL>() as u32,
             );
+        }
+
+        if bring_to_front {
+            let _ = SetForegroundWindow(hwnd);
         }
     }
 }
@@ -712,10 +730,6 @@ struct InstanceGuard {
 }
 
 impl InstanceGuard {
-    #[expect(
-        dead_code,
-        reason = "Called once the IPC coordinator window is added in step 4"
-    )]
     fn signal_ipc_ready(&self) {
         unsafe {
             let _ = SetEvent(self.ready_event.0);
@@ -845,25 +859,288 @@ fn notify_existing_instance(ready_event: HANDLE) -> bool {
     unsafe { PostMessageW(Some(ipc_hwnd), WM_APP_NEW_WINDOW, WPARAM(0), LPARAM(0)) }.is_ok()
 }
 
+#[derive(Default)]
+struct CoordinatorState {
+    next_window_id: usize,
+    next_cascade_step: u32,
+    /// Active window roster: `(window_id, handle)`. It doesn't control thread lifetimes —
+    /// each window thread runs on its own. Stored here for three jobs:
+    /// - Count: `is_empty()` decides whether to cascade a new window, and when to post `WM_QUIT`.
+    /// - Lookup: matches the `window_id` from `WM_APP_WINDOW_EXITED` to the right thread.
+    /// - Cleanup: holds each `JoinHandle` so `handle.join()` can wait for exit and free OS resources.
+    threads: Vec<(usize, JoinHandle<()>)>,
+}
+
+impl CoordinatorState {
+    /// Spawns a new dedicated UI thread for a top-level Explorer Lite window and records it in `self.threads`.
+    ///
+    /// # Flow
+    ///
+    /// ```text
+    /// │
+    /// ├── 1. Pick cascade offset (`cascade_step`):
+    /// │    ├── `self.threads.is_empty()` -> `None` (first window: use saved placement or center, no offset)
+    /// │    └── Window(s) already open    -> `Some(step)` and increment `next_cascade_step` (shift diagonally)
+    /// │
+    /// ├── 2. Assign a unique `window_id` (`next_window_id.wrapping_add(1)`)
+    /// │    └── Used for the thread name and matching the window later when `WM_APP_WINDOW_EXITED` arrives.
+    /// │
+    /// ├── 3. Convert `ipc_hwnd` to `usize`:
+    /// │    └── Raw `HWND` pointers aren't `Send`; casting to `usize` lets us move it into the new thread
+    /// │        so it can post `WM_APP_WINDOW_EXITED` back here when closed.
+    /// │
+    /// └── 4. Spawn `"explorer-lite-window-{window_id}"` running `run_window_thread(...)`:
+    ///      ├── `Ok(handle)` -> push `(window_id, handle)` into `self.threads` to track and join on exit.
+    ///      └── `Err(err)`   -> log the error and skip tracking.
+    /// ```
+    fn spawn_window_thread(&mut self, ipc_hwnd: HWND) {
+        let cascade_step = if self.threads.is_empty() {
+            None
+        } else {
+            let step = self.next_cascade_step;
+            self.next_cascade_step = self.next_cascade_step.wrapping_add(1);
+            Some(step)
+        };
+
+        self.next_window_id = self.next_window_id.wrapping_add(1);
+        let window_id = self.next_window_id;
+
+        let ipc_hwnd_raw = ipc_hwnd.0 as usize;
+
+        match thread::Builder::new()
+            .name(format!("explorer-lite-window-{window_id}"))
+            .spawn(move || {
+                run_window_thread(ipc_hwnd_raw, window_id, cascade_step);
+            }) {
+            Ok(handle) => {
+                self.threads.push((window_id, handle));
+            }
+            Err(err) => {
+                log::error!("Failed to spawn window thread: {err}");
+            }
+        }
+    }
+
+    /// Handles a `WM_APP_WINDOW_EXITED` message from a closing window thread.
+    fn handle_window_exited(&mut self, ipc_hwnd: HWND, window_id: usize) {
+        // Find this window's index (`pos`) in the roster using its `window_id`.
+        if let Some(pos) = self.threads.iter().position(|(id, _)| *id == window_id) {
+            // `remove(pos)` moves `(window_id, handle)` out of the `Vec` (it does NOT drop or kill the thread).
+            let (_, handle) = self.threads.remove(pos);
+            // Wait until Windows confirms this thread has completely exited and release its resources.
+            let _ = handle.join();
+        }
+
+        // If the roster is now empty (the last open window just closed), tear down the hidden
+        // IPC window and post `WM_QUIT` so `GetMessageW` in `run()` returns 0 and exits the process.
+        if self.threads.is_empty() {
+            unsafe {
+                let _ = DestroyWindow(ipc_hwnd);
+                PostQuitMessage(0);
+            }
+        }
+    }
+
+    fn join_all(&mut self) {
+        for (_, handle) in self.threads.drain(..) {
+            let _ = handle.join();
+        }
+    }
+}
+
+/// Window procedure for the hidden IPC coordinator window (`HWND_MESSAGE`).
+///
+/// # Flow
+///
+/// ```text
+/// │
+/// ├── WM_CREATE (runs once during CreateWindowExW)
+/// │    └── Pulls the previously passed CoordinatorState pointer from lpCreateParams
+/// │        -> saves it in `GWLP_USERDATA` -> returns LRESULT(0)
+/// │
+/// ├── All later messages (load `state` from `GWLP_USERDATA`)
+/// │    ├── WM_APP_NEW_WINDOW    -> spawns a new window thread (`spawn_window_thread`) -> returns LRESULT(0)
+/// │    ├── WM_APP_WINDOW_EXITED -> removes & joins exited thread; quits process if last -> returns LRESULT(0)
+/// │    ├── WM_NCDESTROY         -> clears `GWLP_USERDATA` back to 0 -> falls through to DefWindowProcW
+/// │    └── anything else        -> falls through to DefWindowProcW
+/// │
+/// └── Fallback: `DefWindowProcW` handles standard system messages.
+/// ```
+unsafe extern "system" fn ipc_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    if msg == WM_CREATE
+        && let Some(create_struct) = unsafe { (lparam.0 as *const CREATESTRUCTW).as_ref() }
+    {
+        let state_ptr = create_struct.lpCreateParams.cast::<CoordinatorState>();
+        unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, state_ptr as isize) };
+        return LRESULT(0);
+    }
+
+    let state_ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut CoordinatorState };
+    if let Some(state) = unsafe { state_ptr.as_mut() } {
+        match msg {
+            WM_APP_NEW_WINDOW => {
+                state.spawn_window_thread(hwnd);
+                return LRESULT(0);
+            }
+            WM_APP_WINDOW_EXITED => {
+                // `wparam.0` is the `window_id` of the window that closed (packed into `WPARAM`
+                // by `run_window_thread` right after its message loop ends).
+                state.handle_window_exited(hwnd, wparam.0);
+                return LRESULT(0);
+            }
+            WM_NCDESTROY => unsafe {
+                SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+            },
+            _ => {}
+        }
+    }
+
+    unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+}
+
+/// Creates a hidden message-only window (`HWND_MESSAGE`) that receives cross-process
+/// `WM_APP_NEW_WINDOW` requests and `WM_APP_WINDOW_EXITED` notices from window threads.
+fn create_ipc_window(state: &mut CoordinatorState) -> Result<HWND> {
+    let instance = unsafe { GetModuleHandleW(None)? };
+    let hinstance = HINSTANCE(instance.0);
+
+    let wnd_class = WNDCLASSEXW {
+        cbSize: size_of::<WNDCLASSEXW>() as u32,
+        lpfnWndProc: Some(ipc_wnd_proc),
+        hInstance: hinstance,
+        lpszClassName: IPC_WINDOW_CLASS_NAME,
+        ..Default::default()
+    };
+
+    unsafe {
+        let _ = RegisterClassExW(&raw const wnd_class);
+    }
+
+    unsafe {
+        CreateWindowExW(
+            WINDOW_EX_STYLE(0),
+            IPC_WINDOW_CLASS_NAME,
+            PCWSTR::null(),
+            WINDOW_STYLE(0),
+            0,
+            0,
+            0,
+            0,
+            // Passing `HWND_MESSAGE` as the parent creates a "message-only window":
+            // - Invisible, no size, no taskbar entry, no Z-order, and no mouse/keyboard input.
+            // - Cannot be hit by broadcast messages, yet still has a full message queue and can
+            //   be located by duplicate launches via `FindWindowW(IPC_WINDOW_CLASS_NAME, None)`.
+            // - Exists purely as a lightweight mailbox for `WM_APP_NEW_WINDOW` and `WM_APP_WINDOW_EXITED`.
+            Some(HWND_MESSAGE),
+            None,
+            Some(hinstance),
+            // Because `ipc_wnd_proc` is a plain C callback (`extern "system"`), it cannot capture
+            // `state` directly like a Rust closure. We pass its raw pointer here via `lpCreateParams`:
+            //   CreateWindowExW -> WM_CREATE (extract & store in GWLP_USERDATA)
+            //                   -> WM_APP_NEW_WINDOW / WM_APP_WINDOW_EXITED (read back & mutate state)
+            //                   -> WM_NCDESTROY (clear GWLP_USERDATA back to 0)
+            // Note: `state` is heap-pinned inside `Box` in `run()`, so its address stays valid for
+            // the entire lifetime of this IPC window.
+            Some((&raw mut *state).cast()),
+        )
+    }
+}
+
+/// Runs one window's dedicated UI thread (`"explorer-lite-window-{window_id}"`).
+fn run_window_thread(ipc_hwnd_raw: usize, window_id: usize, cascade_step: Option<u32>) {
+    let result = (|| -> Result<()> {
+        // Install thread-local DWM transition hook and whitelist this UI thread for dark mode hooks.
+        let _thread_hooks = HookGuard::install_thread_msg_preprocess_hook()?;
+
+        // Initialize OLE (and STA COM) on this window's dedicated UI thread.
+        let _ole = OleGuard::new()?;
+
+        // Create and run the window's own message pump.
+        let controller = AppController::new(cascade_step);
+        let window = MainWindow::create(controller)?;
+        let _exit_code = window.run_message_loop()?;
+        Ok(())
+    })();
+
+    if let Err(err) = result {
+        log::error!("Window thread {window_id} exited with error: {err:?}");
+    }
+
+    unsafe {
+        let _ = PostMessageW(
+            Some(HWND(ipc_hwnd_raw as *mut _)),
+            WM_APP_WINDOW_EXITED,
+            WPARAM(window_id),
+            LPARAM(0),
+        );
+    }
+}
+
 fn run() -> Result<()> {
     // 1. Reuse an already running instance instead of keeping a duplicate process alive.
-    let _instance_guard = match try_acquire_single_instance()? {
+    let instance_guard = match try_acquire_single_instance()? {
         InstanceAcquire::Primary(guard) => guard,
         InstanceAcquire::ForwardedToExisting => return Ok(()),
     };
 
-    // 2. Install process-wide classic appearance and menu hooks
+    // 2. Install process-wide classic appearance and menu hooks once for all windows.
     let _hooks = HookGuard::install()?;
 
-    // 3. Initialize OLE
-    let _ole = OleGuard::new()?;
+    // 3. Create the hidden IPC coordinator window and wake any waiting secondary launches.
+    let mut state = Box::new(CoordinatorState::default());
+    let ipc_hwnd = create_ipc_window(&mut state)?;
 
-    // 4. Create the main application window with safe state binding
-    let controller = AppController::default();
-    let window = MainWindow::create(controller)?;
+    // Open the `IPC_READY_EVENT` gate now that `ipc_hwnd` exists so waiting secondary launches
+    // can proceed to `FindWindowW`. See the doc comment on `notify_existing_instance` for the
+    // waiting and forwarding flow.
+    instance_guard.signal_ipc_ready();
 
-    // 5. Run the message pump
-    let _exit_code = window.run_message_loop()?;
+    // 4. Spawn the first window thread.
+    state.spawn_window_thread(ipc_hwnd);
+    // NOTE:
+    // If spawning the thread fails, `spawn_window_thread` only logs the error and skips
+    // `self.threads.push((window_id, handle))`. Without this guard, we'd enter `GetMessageW`
+    // with 0 windows and stay stuck in the background forever (no window to send
+    // `WM_APP_WINDOW_EXITED` and tell this coordinator to exit).
+    if state.threads.is_empty() {
+        unsafe {
+            let _ = DestroyWindow(ipc_hwnd);
+        }
+        return Ok(());
+    }
+
+    // 5. Run the message loop for `ipc_hwnd`, keeping the process alive until
+    // `handle_window_exited` posts `WM_QUIT` after the last window closes (`GetMessageW` returns 0).
+    //
+    // # Why a message loop instead of returning or just calling `join()` on the window thread(s)?
+    // - Returning from `run()` immediately exits the process and kills all window threads.
+    // - Blocking in `join()` leaves nobody reading `ipc_hwnd`'s queue, so duplicate launches
+    //   sending `WM_APP_NEW_WINDOW` would be ignored.
+    // - `GetMessageW` sleeps at 0% CPU when idle and wakes right away to dispatch incoming
+    //   messages (`WM_APP_NEW_WINDOW`, `WM_APP_WINDOW_EXITED`, etc.) to `ipc_wnd_proc`.
+    let mut msg = MSG::default();
+    loop {
+        let ret = unsafe { GetMessageW(&raw mut msg, None, 0, 0).0 };
+        match ret {
+            0 => break,
+            -1 => return Err(windows::core::Error::from_thread()),
+            _ => unsafe {
+                DispatchMessageW(&raw const msg);
+            },
+        }
+    }
+
+    // Safety net for abnormal exits:
+    // - Normal exit: `handle_window_exited()` already removed and joined every thread before
+    //   posting `WM_QUIT`, so `self.threads` is empty and this does nothing.
+    // - Early `WM_QUIT`: if something externally exits the loop above while window threads are
+    //   still running, wait for them to finish teardown instead of killing them mid-exit.
+    state.join_all();
 
     Ok(())
 }
