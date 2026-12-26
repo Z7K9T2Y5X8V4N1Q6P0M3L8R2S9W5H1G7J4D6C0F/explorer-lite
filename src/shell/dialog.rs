@@ -753,7 +753,7 @@ fn disable_controls_outside(parent: HWND, top: HWND) {
     }
 }
 
-// NOTE: #[implement] macro expansion triggers clippy::ref_as_ptr internally.
+// NOTE: `#[implement]` macro expansion triggers `clippy::inline_always` internally.
 #[implement(IFileDialogEvents)]
 struct DialogEvents {
     host_hwnd: usize,

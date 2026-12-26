@@ -15,9 +15,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
     DestroyWindow, DispatchMessageW, EnumChildWindows, GCLP_HBRBACKGROUND, GWLP_USERDATA,
     GetClientRect, GetMessageW, GetWindowLongPtrW, HCURSOR, HICON, IsWindow, MINMAXINFO, MSG,
     PostQuitMessage, RegisterClassExW, SendMessageW, SetClassLongPtrW, SetWindowLongPtrW,
-    TranslateMessage, WM_APP, WM_CLOSE, WM_CREATE, WM_DESTROY, WM_ERASEBKGND, WM_GETMINMAXINFO,
-    WM_NCDESTROY, WM_SETTINGCHANGE, WM_SIZE, WM_SYSCOLORCHANGE, WM_THEMECHANGED, WM_TIMER,
-    WNDCLASSEXW, WS_CLIPCHILDREN, WS_EX_APPWINDOW, WS_EX_WINDOWEDGE, WS_OVERLAPPEDWINDOW,
+    TranslateMessage, WA_INACTIVE, WM_ACTIVATE, WM_APP, WM_CLOSE, WM_CREATE, WM_DESTROY,
+    WM_ERASEBKGND, WM_GETMINMAXINFO, WM_NCDESTROY, WM_SETTINGCHANGE, WM_SIZE, WM_SYSCOLORCHANGE,
+    WM_THEMECHANGED, WM_TIMER, WNDCLASSEXW, WS_CLIPCHILDREN, WS_EX_APPWINDOW, WS_EX_WINDOWEDGE,
+    WS_OVERLAPPEDWINDOW,
 };
 use windows::core::{BOOL, PCWSTR, Result, w};
 
@@ -43,6 +44,9 @@ pub trait WindowHandler {
 
     /// Called when the window size changes.
     fn on_size(&mut self, _hwnd: HWND, _width: i32, _height: i32) {}
+
+    /// Called when the window becomes active (`WM_ACTIVATE` with a non-`WA_INACTIVE` state).
+    fn on_activate(&mut self, _hwnd: HWND) {}
 
     /// Called when the window receives `WM_CLOSE`. Return `true` to suppress default destruction.
     fn on_close(&mut self, _hwnd: HWND) -> bool {
@@ -280,6 +284,16 @@ impl<H: WindowHandler + 'static> MainWindow<H> {
                             refresh_window_theme(hwnd, lparam);
                             handler.on_theme_changed(hwnd);
                         }
+                    }
+                }
+                WM_ACTIVATE => {
+                    // Win32 packs two 16-bit values into `wParam` for `WM_ACTIVATE`:
+                    // - Low 16 bits (`LOWORD`): activation state (0 = WA_INACTIVE, 1 = WA_ACTIVE, 2 = WA_CLICKACTIVE).
+                    // - High 16 bits (`HIWORD`): non-zero if the window is minimized.
+                    // Keep only the low 16 bits so the minimized flag never causes a false match.
+                    let state = wparam.0 as u16;
+                    if state != WA_INACTIVE as u16 {
+                        handler.on_activate(hwnd);
                     }
                 }
                 WM_SIZE => {

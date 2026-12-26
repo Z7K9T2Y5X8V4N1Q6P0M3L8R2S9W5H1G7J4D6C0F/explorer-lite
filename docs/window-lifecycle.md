@@ -22,17 +22,19 @@ sequenceDiagram
         Launch->>Coord: HookGuard::install() once for process
         Launch->>Coord: Create hidden HWND_MESSAGE IPC window
         Coord->>Coord: signal_ipc_ready() (SetEvent)
-        Coord->>Win: spawn_window_thread() -> run_window_thread(..., cascade_step = None)
+        Coord->>Win: spawn_window_thread() -> run_window_thread(..., is_duplicate = false, anchor_hwnd = None)
         Coord->>Coord: Pump IPC messages until last window exits
     else Already running (secondary)
         Launch->>Launch: WaitForSingleObject(ready_event, 3000ms)
         Launch->>Launch: FindWindowW("ExplorerLiteIpcWClass")
         Launch->>Coord: AllowSetForegroundWindow(pid) + PostMessageW(WM_APP_NEW_WINDOW)
         Launch->>Launch: Exit immediately (0)
-        Coord->>Win: spawn_window_thread() -> run_window_thread(..., cascade_step = Some(step))
-        Note right of Win: Cascaded diagonally if another window<br/>is already open#59; brought to foreground
+        Coord->>Win: spawn_window_thread() -> run_window_thread(..., is_duplicate = true, anchor_hwnd)
+        Note right of Win: Cascaded +1 step from the last activated<br/>surviving window's normal rect#59; brought to foreground
     end
 
+    Win-->>Coord: PostMessageW(WM_APP_WINDOW_ACTIVATED, window_id, hwnd)
+    Coord->>Coord: Record HWND & move window to back of active roster
     Win-->>Coord: PostMessageW(WM_APP_WINDOW_EXITED, window_id)
     Coord->>Coord: Remove & join exited window thread
     opt threads.is_empty() (last window closed)
@@ -40,6 +42,8 @@ sequenceDiagram
         Coord->>Coord: Process exits cleanly
     end
 ```
+
+See [`window-cascade.md`](window-cascade.md) for the detailed anchor-tracking sequence and placement/wrap flowcharts.
 
 ---
 
@@ -82,7 +86,7 @@ sequenceDiagram
         end
 
         Main->>Main: on_app_message(WM_APP_LAYOUT)
-        Main->>Main: restore_window_placement(hwnd, cascade_step) & layout both controls
+        Main->>Main: restore_window_placement(hwnd, cascade_mode) & layout both controls
         Main->>Main: reveal_window(hwnd, show_cmd, bring_to_front): DWMWA_CLOAK(TRUE) -> ShowWindow + UpdateWindow -> DwmFlush -> DWMWA_CLOAK(FALSE)
         Note over Main,STA: Reused windows also call SetForegroundWindow(hwnd) after uncloaking
     end

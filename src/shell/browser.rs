@@ -346,7 +346,7 @@ fn parse_shell_item(path: PCWSTR) -> Result<IShellItem> {
     Ok(item)
 }
 
-// NOTE: #[implement] macro expansion triggers clippy::ref_as_ptr internally.
+// NOTE: `#[implement]` macro expansion triggers `clippy::inline_always` internally.
 #[implement(IExplorerBrowserEvents)]
 struct BrowserEvents {
     on_navigate: Box<dyn Fn(&IShellItem) + Send + Sync>,

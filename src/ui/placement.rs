@@ -12,7 +12,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetWindowPlacement, GetWindowRect, SHOW_WINDOW_CMD, SM_CXPADDEDBORDER, SM_CYCAPTION,
     SM_CYSIZEFRAME, SW_HIDE, SW_SHOW, SW_SHOWMAXIMIZED, SW_SHOWMINIMIZED, SWP_NOACTIVATE,
     SWP_NOSIZE, SWP_NOZORDER, SetWindowPlacement, SetWindowPos, WINDOWPLACEMENT,
-    WPF_RESTORETOMAXIMIZED,
+    WINDOWPLACEMENT_FLAGS, WPF_RESTORETOMAXIMIZED,
 };
 use winreg::enums::{HKEY_CURRENT_USER, RegType};
 use winreg::{RegKey, RegValue};
@@ -20,46 +20,103 @@ use winreg::{RegKey, RegValue};
 const REG_SUBKEY: &str = "Software\\ExplorerLite";
 const REG_VALUE_NAME: &str = "WindowPlacement";
 
-/// Restores the saved `WINDOWPLACEMENT` from the registry while keeping the window hidden.
+/// Specifies how a new host window should determine its initial placement.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CascadeMode {
+    /// First window: restore saved placement from the registry (or center if none saved).
+    None,
+    /// Subsequent window: cascade +1 step down-right from the given anchor window's restored
+    /// placement (or fall back to the saved placement + 1 step if unavailable).
+    FromAnchor(Option<HWND>),
+}
+
+/// Restores the window's initial placement while keeping it hidden, and returns
+/// `SW_SHOW` or `SW_SHOWMAXIMIZED` for the caller to reveal later.
 ///
-/// If no valid placement is saved (e.g. on first run), centers the window on its monitor's
-/// work area (`rcWork`, excluding the taskbar) instead.
-///
-/// When `cascade_step` is `Some(step)` and the restored window is not maximized, shifts the
-/// window diagonally so new windows don't stack right on top of existing ones.
-///
-/// Returns `SW_SHOW` or `SW_SHOWMAXIMIZED` for later—keeps the window hidden until the caller
-/// finishes putting the address bar and file list inside.
-///
-/// # How it works
+/// # Flow
 ///
 /// ```text
+/// restore_window_placement(hwnd, cascade_mode)
 /// │
-/// ├── 1. Try loading saved position & size (`try_restore_window_placement`):
-/// │    ├── Found -> keep the saved `show_cmd`
-/// │    └── None  -> center on monitor's `rcWork` (screen minus taskbar) and fall back to `SW_SHOW`
+/// ├── CascadeMode::None (first window)
+/// │    └── restore_or_center_window(hwnd) -> return saved show_cmd (or SW_SHOW if centered)
 /// │
-/// ├── 2. Cascade if another window is already open (`Some(step)`):
-/// │    └── If not maximized -> shift diagonally down-right so it doesn't stack on top of existing ones
-/// │
-/// └── 3. Return `show_cmd` (caller shows the window once child controls are laid out)
+/// └── CascadeMode::FromAnchor(anchor_hwnd) (subsequent window)
+///      │  (Note: if a previous anchor closed earlier, `handle_window_exited` already removed it,
+///      │   so `anchor_hwnd` is the previous most recently activated surviving window.)
+///      │
+///      ├── Anchor exists & copy normal placement ok
+///      │    └── cascade_window(hwnd) (+1 step from anchor's normal rect) -> return SW_SHOW
+///      │
+///      └── Fallback (anchor is None on cold-start double launch, or anchor closed mid-startup)
+///           └── show_cmd = restore_or_center_window(hwnd)
+///                ├── show_cmd != SW_SHOWMAXIMIZED -> cascade_window(hwnd)
+///                │     (+1 step from the saved registry position, or from screen center
+///                │      if nothing is saved yet — e.g. first run)
+///                └── show_cmd == SW_SHOWMAXIMIZED -> skip cascade (will fill screen anyway)
+///                -> return show_cmd
 /// ```
-pub fn restore_window_placement(hwnd: HWND, cascade_step: Option<u32>) -> SHOW_WINDOW_CMD {
-    let show_cmd = if let Some(show_cmd) = try_restore_window_placement(hwnd) {
-        show_cmd
-    } else {
-        center_window(hwnd);
+pub fn restore_window_placement(hwnd: HWND, cascade_mode: CascadeMode) -> SHOW_WINDOW_CMD {
+    if let CascadeMode::FromAnchor(anchor_hwnd) = cascade_mode {
+        if let Some(anchor_hwnd) = anchor_hwnd
+            && try_apply_anchor_normal_placement(hwnd, anchor_hwnd)
+        {
+            cascade_window(hwnd);
+            return SW_SHOW;
+        }
 
-        SW_SHOW
-    };
-
-    if show_cmd != SW_SHOWMAXIMIZED
-        && let Some(step) = cascade_step
-    {
-        cascade_window(hwnd, step);
+        // Fallback
+        let show_cmd = restore_or_center_window(hwnd);
+        if show_cmd != SW_SHOWMAXIMIZED {
+            cascade_window(hwnd);
+        }
+        return show_cmd;
     }
 
-    show_cmd
+    // CascadeMode::None
+    restore_or_center_window(hwnd)
+}
+
+fn restore_or_center_window(hwnd: HWND) -> SHOW_WINDOW_CMD {
+    try_restore_window_placement(hwnd)
+        // No saved WindowPlacement in registry (first run) / invalid data
+        .unwrap_or_else(|| {
+            center_window(hwnd);
+            SW_SHOW
+        })
+}
+
+/// Copies `anchor_hwnd`'s normal (restored) position and size onto `hwnd` while keeping `hwnd` hidden.
+///
+/// # Why `Get/SetWindowPlacement` instead of `GetWindowRect` + `SetWindowPos`?
+/// 1. Don't use `GetWindowRect` on the anchor — it gives the wrong rect if the anchor isn't
+///    in its normal state (full-screen size when maximized, `-32000, -32000` when minimized).
+///    `GetWindowPlacement` always returns the normal restored position and size.
+/// 2. No manual taskbar offset math — Windows converts workspace coordinates to screen
+///    coordinates for us, even if the taskbar is on the top or left edge.
+fn try_apply_anchor_normal_placement(hwnd: HWND, anchor_hwnd: HWND) -> bool {
+    let mut wp = WINDOWPLACEMENT {
+        length: size_of::<WINDOWPLACEMENT>() as u32,
+        ..Default::default()
+    };
+
+    if let Err(err) = unsafe { GetWindowPlacement(anchor_hwnd, &raw mut wp) } {
+        log::warn!("GetWindowPlacement failed for cascade anchor: {err:?}");
+        return false;
+    }
+
+    wp.length = size_of::<WINDOWPLACEMENT>() as u32;
+    // Set this to `SW_HIDE`, otherwise `SetWindowPlacement` uses the anchor's `showCmd`
+    // and pops the window up right away before we finish laying it out.
+    wp.showCmd = SW_HIDE.0 as u32;
+    // Clear any leftover flags (e.g. `WPF_RESTORETOMAXIMIZED`) that might be copied from the anchor.
+    wp.flags = WINDOWPLACEMENT_FLAGS::default();
+    if let Err(err) = unsafe { SetWindowPlacement(hwnd, &raw const wp) } {
+        log::warn!("SetWindowPlacement failed while applying anchor placement: {err:?}");
+        return false;
+    }
+
+    true
 }
 
 /// Reads and applies the saved `WINDOWPLACEMENT` from the registry while keeping `hwnd` hidden.
@@ -125,8 +182,8 @@ fn try_restore_window_placement(hwnd: HWND) -> Option<SHOW_WINDOW_CMD> {
         SW_SHOW
     };
 
-    // Apply the normal rect while keeping the window hidden so the caller can finish
-    // laying out child controls before revealing the window with `show_cmd`.
+    // Set this to `SW_HIDE`, otherwise `SetWindowPlacement` uses the anchor's `showCmd`
+    // and pops the window up right away before we finish laying it out.
     wp.showCmd = SW_HIDE.0 as u32;
     if let Err(err) = unsafe { SetWindowPlacement(hwnd, &raw const wp) } {
         log::warn!("SetWindowPlacement failed: {err:?}");
@@ -224,8 +281,10 @@ fn center_window(hwnd: HWND) {
     }
 }
 
-/// Offsets a reused window diagonally inside its monitor's work area (`rcWork`)
-/// so it doesn't sit directly on top of an already open window.
+/// Shifts `hwnd` diagonally down-right by 1 cascade step relative to its current screen rect.
+///
+/// If shifting pushes the window past the monitor's work area (`rcWork`), wraps back to the
+/// top-left corner of `rcWork` offset by 1 step (clamped to keep the window fully inside `rcWork`).
 ///
 /// # How it works
 ///
@@ -239,58 +298,33 @@ fn center_window(hwnd: HWND) {
 /// │
 /// ├── 3. Fill `MONITORINFO` (`GetMonitorInfoW`):
 /// │    └── Populates `rcMonitor`, `rcWork`, `dwFlags`. We only use `info.rcWork` (screen minus taskbar).
-/// │        Fail -> warn & return (need `info.rcWork` for steps 5-7).
+/// │        Fail -> warn & return (need `info.rcWork` for steps 5-6).
 /// │
 /// ├── 4. Ask Windows how tall 1 step should be (`step_size`):
 /// │    └── `SM_CYCAPTION + SM_CYSIZEFRAME + SM_CXPADDEDBORDER` at `window_dpi(hwnd)`
-/// │        = actual title bar + top border height, so the previous window's title bar stays visible.
-/// │        If `<= 0` -> return (avoids divide-by-zero in step 6).
+/// │        (e.g. ~31px at 96 DPI) = title bar + top border height, so the anchor window's
+/// │        title bar stays visible. If `<= 0` -> return.
 /// │
 /// ├── 5. Calculate the max allowed `left` / `top` starting point (`max_x`, `max_y`):
 /// │    ├── `max_x = (work.right - width).max(work.left)`  (beyond this -> right edge overflows `rcWork`)
 /// │    └── `max_y = (work.bottom - height).max(work.top)`  (beyond this -> bottom edge overflows `rcWork` / taskbar)
-/// │        (`.max(work.left/top)` clamps to the origin if window is wider/taller than `rcWork`.)
+/// │        (`.max(work.left/top)` clamps to the origin if the window is wider/taller than `rcWork`.)
+/// │        (See `assets/window-cascade/cascade-max-x.png` and `assets/window-cascade/cascade-max-y.png`)
 /// │
-/// ├── 6. How many windows can fit? (`max_slots` & `offset`):
-/// │    │  Formula:  total distance we can move  ÷  distance per step
-/// │    │            =  max windows that fit on this screen (`rcWork`) (without going off-screen)
-/// │    │  (See `assets/window-cascade/cascade-max-x.png` and `assets/window-cascade/cascade-max-y.png`)
-/// │    │
-/// │    ├── `max_slots = ((max_x - work.left) / step_size).min((max_y - work.top) / step_size)`
-/// │    │   Shortest-side rule: diagonal shifting moves right AND down by `step_size` together.
-/// │    │   If 29 fit horizontally and only 14 fit vertically, take 14 — otherwise the 15th
-/// │    │   window hits the bottom edge even though the right side still has room.
-/// │    │   If `<= 0` -> no room to shift at all, return.
-/// │    │
-/// │    ├── `slot = (step % max_slots) + 1` and `offset = slot * step_size`:
-/// │    │   Example (`max_slots = 14`, `step_size = 31px`):
-/// │    │   ├── step =  0 -> (0  % 14) + 1 =  1 -> offset =  1 * 31 =  31px  (1st duplicate window already shifts!)
-/// │    │   ├── step =  1 -> (1  % 14) + 1 =  2 -> offset =  2 * 31 =  62px
-/// │    │   ├── ...
-/// │    │   ├── step = 13 -> (13 % 14) + 1 = 14 -> offset = 14 * 31 = 434px  (last slot before bottom wall)
-/// │    │   └── step = 14 -> (14 % 14) + 1 =  1 -> offset =  1 * 31 =  31px  (wraps back to slot 1!)
-/// │    │
-/// │    │   (`+ 1`: `step = 0` is already the 1st duplicate window, so it must shift 1 step, not 0px.)
-/// │    │   (`% max_slots`: loops back to slot 1 once all slots are used.)
+/// ├── 6. Shift +1 step down-right, OR wrap back to top-left if it hits the edge:
+/// │    ├── Normal case (e.g. anchor at `(100, 100)`, `step_size = 31`, `max_x = 920`, `max_y = 440`):
+/// │    │   `x = 100 + 31 = 131`, `y = 100 + 31 = 131` (fits -> keep it).
+/// │    └── Overflow case (e.g. anchor at `(900, 420)`, `step_size = 31`, `max_x = 920`, `max_y = 440`):
+/// │        `x = 931 > 920` or `y = 451 > 440` -> hits the edge!
+/// │        Wrap to `(work.left + step_size, work.top + step_size)` (e.g. `(31, 31)`),
+/// │        clamped with `.min(max_x)` / `.min(max_y)` so it never overflows `rcWork`.
 /// │
-/// ├── 7. Move from current spot, OR jump back to top-left if it hits the edge:
-/// │    ├── Try shifting from the previous window: `x = rect.left + offset`, `y = rect.top + offset`.
-/// │    └── If `x > max_x || y > max_y` (hit the right or bottom wall):
-/// │        Jump back to `rcWork` top-left + `offset`: `(work.left + offset, work.top + offset)`,
-/// │        clamped with `.min(max_x)` / `.min(max_y)` as a final safety stop.
-/// │
-/// │        Example (`work = (0, 0)`, `max_x = 920`, `max_y = 440`, `offset = 93px`):
-/// │        ├── Previous window at `(800, 400)` -> try `(893, 493)`
-/// │        ├── `493 > 440` -> hits the bottom wall!
-/// │        └── Jump back to `(0 + 93, 0 + 93)` = `(93, 93)`
-/// │            (if even `work.top + offset > max_y`, `.min(max_y)` pins it at `max_y` so it never overflows).
-/// │
-/// └── 8. Apply the new `(x, y)` (`SetWindowPos`):
+/// └── 7. Apply the new `(x, y)` (`SetWindowPos`):
 ///      ├── `SWP_NOSIZE`     -> keep current width/height (ignore `0, 0`)
 ///      ├── `SWP_NOZORDER`   -> don't change front/back stacking order
 ///      └── `SWP_NOACTIVATE` -> don't steal focus or make the hidden window pop up
 /// ```
-fn cascade_window(hwnd: HWND, step: u32) {
+fn cascade_window(hwnd: HWND) {
     let mut rect = RECT::default();
     if let Err(err) = unsafe { GetWindowRect(hwnd, &raw mut rect) } {
         log::warn!("GetWindowRect failed while cascading window: {err:?}");
@@ -323,19 +357,11 @@ fn cascade_window(hwnd: HWND, step: u32) {
     let max_x = (work.right - width).max(work.left);
     let max_y = (work.bottom - height).max(work.top);
 
-    let max_slots = ((max_x - work.left) / step_size).min((max_y - work.top) / step_size);
-    if max_slots <= 0 {
-        return;
-    }
-
-    let slot = (step % max_slots as u32) as i32 + 1;
-    let offset = slot * step_size;
-
-    let mut x = rect.left + offset;
-    let mut y = rect.top + offset;
+    let mut x = rect.left + step_size;
+    let mut y = rect.top + step_size;
     if x > max_x || y > max_y {
-        x = (work.left + offset).min(max_x);
-        y = (work.top + offset).min(max_y);
+        x = (work.left + step_size).min(max_x);
+        y = (work.top + step_size).min(max_y);
     }
 
     if let Err(err) = unsafe {

@@ -14,7 +14,7 @@ use crate::shell::appearance::WindowAppearance;
 use crate::shell::browser::{ShellBrowser, ViewNavAction, default_launch_folder};
 use crate::shell::dialog::{AddressBar, WM_APP_DIALOG_CLOSED, WM_APP_LAYOUT, WM_APP_REFRESH};
 use crate::shell::sound::play_navigation_sound;
-use crate::ui::placement::{restore_window_placement, save_window_placement};
+use crate::ui::placement::{CascadeMode, restore_window_placement, save_window_placement};
 use crate::ui::window::{MainWindow, WindowHandler};
 use std::cell::Cell;
 use std::collections::VecDeque;
@@ -46,6 +46,7 @@ use windows::core::{AgileReference, BOOL, PCWSTR, Result, w};
 const WM_APP_EVENT: u32 = WM_APP + 3;
 const WM_APP_NEW_WINDOW: u32 = WM_APP + 100;
 const WM_APP_WINDOW_EXITED: u32 = WM_APP + 101;
+const WM_APP_WINDOW_ACTIVATED: u32 = WM_APP + 102;
 
 const SINGLE_INSTANCE_MUTEX: PCWSTR =
     w!("Local\\ExplorerLite.SingleInstance.Z7K9T2Y5X8V4N1Q6P0M3L8R2S9W5H1G7J4D6C0F");
@@ -127,14 +128,33 @@ pub struct AppController {
     shell_browser_dark_mode: bool,
     pending_theme_rebuild: bool,
     window_state: WindowState,
-    cascade_step: Option<u32>,
+    ipc_hwnd_raw: usize,
+    window_id: usize,
+    is_duplicate: bool,
+    anchor_hwnd_raw: Option<usize>,
 }
 
 impl AppController {
-    fn new(cascade_step: Option<u32>) -> Self {
+    fn new(
+        ipc_hwnd_raw: usize,
+        window_id: usize,
+        is_duplicate: bool,
+        anchor_hwnd_raw: Option<usize>,
+    ) -> Self {
         Self {
-            cascade_step,
+            ipc_hwnd_raw,
+            window_id,
+            is_duplicate,
+            anchor_hwnd_raw,
             ..Self::default()
+        }
+    }
+
+    fn cascade_mode(&self) -> CascadeMode {
+        if self.is_duplicate {
+            CascadeMode::FromAnchor(self.anchor_hwnd_raw.map(|raw| HWND(raw as *mut _)))
+        } else {
+            CascadeMode::None
         }
     }
 
@@ -437,6 +457,22 @@ impl WindowHandler for AppController {
         self.layout(width, height);
     }
 
+    fn on_activate(&mut self, hwnd: HWND) {
+        // Skip reporting activation if the window is already closing (so it won't become
+        // the cascade anchor while shutting down) or if the coordinator IPC window handle is null.
+        if self.window_state == WindowState::Closing || self.ipc_hwnd_raw == 0 {
+            return;
+        }
+        unsafe {
+            let _ = PostMessageW(
+                Some(HWND(self.ipc_hwnd_raw as *mut _)),
+                WM_APP_WINDOW_ACTIVATED,
+                WPARAM(self.window_id),
+                LPARAM(hwnd.0 as isize),
+            );
+        }
+    }
+
     fn on_close(&mut self, hwnd: HWND) -> bool {
         // Save placement BEFORE hiding: once we call SW_HIDE, GetWindowPlacement records
         // SW_HIDE instead of the real normal/maximized state. Transition to `Closing` so
@@ -482,6 +518,13 @@ impl WindowHandler for AppController {
                     let _ = DestroyWindow(hwnd);
                 }
             }
+            // Sent in only two places (from `src/shell/dialog.rs`):
+            // 1. Once at startup on the first `OnFolderChange`, after we get `dlg_hwnd` and embed
+            //    `IFileOpenDialog` into `host_hwnd` via `SetParent` (when `window_state == Hidden`:
+            //    restores/cascades placement, lays out both controls, and calls `reveal_window()`
+            //    for the first show).
+            // 2. When `ReBarWindow32` fires `RBN_HEIGHTCHANGE` (e.g., DPI/toolbar height change,
+            //    when `window_state == Shown`: only re-runs `layout()` to reposition `ShellBrowser`).
             WM_APP_LAYOUT => {
                 // NOTE: Ignore any late `WM_APP_LAYOUT` posted by the background address bar thread
                 // after the window has already started closing:
@@ -501,10 +544,11 @@ impl WindowHandler for AppController {
                     return;
                 }
 
-                // Restore saved placement on the first layout pass while still hidden so
-                // controls can be laid out at the restored size before the window appears.
+                // Restore saved placement (or cascade from the anchor window) on the first layout
+                // pass while still hidden so controls can be laid out at the right size before the
+                // window appears.
                 let initial_show_cmd = (self.window_state == WindowState::Hidden)
-                    .then(|| restore_window_placement(hwnd, self.cascade_step));
+                    .then(|| restore_window_placement(hwnd, self.cascade_mode()));
 
                 // Layout controls while the window is still hidden.
                 //
@@ -517,7 +561,7 @@ impl WindowHandler for AppController {
 
                 if let Some(show_cmd) = initial_show_cmd {
                     self.window_state = WindowState::Shown;
-                    reveal_window(hwnd, show_cmd, self.cascade_step.is_some());
+                    reveal_window(hwnd, show_cmd, self.is_duplicate);
                 }
             }
             WM_APP_EVENT => {
@@ -859,16 +903,18 @@ fn notify_existing_instance(ready_event: HANDLE) -> bool {
     unsafe { PostMessageW(Some(ipc_hwnd), WM_APP_NEW_WINDOW, WPARAM(0), LPARAM(0)) }.is_ok()
 }
 
+struct WindowEntry {
+    id: usize,
+    hwnd_raw: usize,
+    handle: JoinHandle<()>,
+}
+
 #[derive(Default)]
 struct CoordinatorState {
     next_window_id: usize,
-    next_cascade_step: u32,
-    /// Active window roster: `(window_id, handle)`. It doesn't control thread lifetimes —
-    /// each window thread runs on its own. Stored here for three jobs:
-    /// - Count: `is_empty()` decides whether to cascade a new window, and when to post `WM_QUIT`.
-    /// - Lookup: matches the `window_id` from `WM_APP_WINDOW_EXITED` to the right thread.
-    /// - Cleanup: holds each `JoinHandle` so `handle.join()` can wait for exit and free OS resources.
-    threads: Vec<(usize, JoinHandle<()>)>,
+    /// Active window roster ordered by most recent activation (the back is the last activated
+    /// surviving window, which serves as the cascade anchor for newly spawned windows).
+    threads: Vec<WindowEntry>,
 }
 
 impl CoordinatorState {
@@ -878,29 +924,51 @@ impl CoordinatorState {
     ///
     /// ```text
     /// │
-    /// ├── 1. Pick cascade offset (`cascade_step`):
-    /// │    ├── `self.threads.is_empty()` -> `None` (first window: use saved placement or center, no offset)
-    /// │    └── Window(s) already open    -> `Some(step)` and increment `next_cascade_step` (shift diagonally)
+    /// ├── 1. Check if this is a duplicate window (`is_duplicate`):
+    /// │    ├── `self.threads.is_empty()` -> `false` (e.g. cold launch with 0 windows open:
+    /// │    │                               restore saved registry placement, or center on screen)
+    /// │    └── Window(s) already open    -> `true`  (e.g. Window 1 is already open and user hits
+    /// │                                    launch again: cascade +1 step from anchor window)
     /// │
-    /// ├── 2. Assign a unique `window_id` (`next_window_id.wrapping_add(1)`)
-    /// │    └── Used for the thread name and matching the window later when `WM_APP_WINDOW_EXITED` arrives.
+    /// ├── 2. Pick cascade anchor (`anchor_hwnd_raw`):
+    /// │    └── Scan `self.threads` from back to front for the most recently activated window
+    /// │        whose `hwnd_raw != 0`:
+    /// │        ├── e.g. `[id=1 (0x1010), id=2 (0x2020)]` -> picks `Some(0x2020)` (Window 2)
+    /// │        ├── e.g. `[id=1 (0x1010), id=2 (0)]`      -> skips Window 2 (still starting), picks `Some(0x1010)`
+    /// │        └── e.g. `[id=1 (0)]` or `[]`             -> returns `None` (falls back to saved placement)
     /// │
-    /// ├── 3. Convert `ipc_hwnd` to `usize`:
-    /// │    └── Raw `HWND` pointers aren't `Send`; casting to `usize` lets us move it into the new thread
-    /// │        so it can post `WM_APP_WINDOW_EXITED` back here when closed.
+    /// ├── 3. Assign a unique `window_id` (`next_window_id.wrapping_add(1)`):
+    /// │    └── e.g. 1st window -> `window_id = 1` -> thread `"explorer-lite-window-1"`
+    /// │             2nd window -> `window_id = 2` -> thread `"explorer-lite-window-2"`
+    /// │             Also matched on `WM_APP_WINDOW_ACTIVATED(window_id, hwnd)` and `WM_APP_WINDOW_EXITED(window_id)`.
     /// │
-    /// └── 4. Spawn `"explorer-lite-window-{window_id}"` running `run_window_thread(...)`:
-    ///      ├── `Ok(handle)` -> push `(window_id, handle)` into `self.threads` to track and join on exit.
+    /// ├── 4. Convert `ipc_hwnd` to `usize`:
+    /// │    └── e.g. `HWND(0x0012_3456)` -> `ipc_hwnd_raw = 0x0012_3456_usize`.
+    /// │        Raw `HWND` pointers aren't `Send`; casting to `usize` lets us move it into the new
+    /// │        thread so it can post `WM_APP_WINDOW_ACTIVATED` / `WM_APP_WINDOW_EXITED` back here.
+    /// │
+    /// └── 5. Spawn `"explorer-lite-window-{window_id}"` running `run_window_thread(...)`:
+    ///      ├── `Ok(handle)` -> push `WindowEntry { id: 2, hwnd_raw: 0, handle }` into `self.threads`
+    ///      │                   (starts at `0`; e.g. once Window 2's first `ShowWindow` triggers
+    ///      │                   `WM_ACTIVATE`, `handle_window_activated` fills in `hwnd_raw = 0x2020`).
     ///      └── `Err(err)`   -> log the error and skip tracking.
     /// ```
     fn spawn_window_thread(&mut self, ipc_hwnd: HWND) {
-        let cascade_step = if self.threads.is_empty() {
-            None
-        } else {
-            let step = self.next_cascade_step;
-            self.next_cascade_step = self.next_cascade_step.wrapping_add(1);
-            Some(step)
-        };
+        // Empty roster means this is the first window (restore saved placement / center).
+        // Non-empty means at least one window is already open (cascade from the anchor).
+        let is_duplicate = !self.threads.is_empty();
+        // Walk backwards from the most recently activated window to pick the cascade anchor.
+        // Skip `hwnd_raw == 0` entries in case the user launches multiple windows rapidly before
+        // the previous window finishes its first `ShowWindow` (which triggers `WM_ACTIVATE` and
+        // reports the real HWND). If all entries are still `0` (e.g., cold-starting and opening
+        // two windows back-to-back), this returns `None` and falls back to the app's saved
+        // placement rather than the previous window's position.
+        let anchor_hwnd_raw = self
+            .threads
+            .iter()
+            .rev()
+            .find(|entry| entry.hwnd_raw != 0)
+            .map(|entry| entry.hwnd_raw);
 
         self.next_window_id = self.next_window_id.wrapping_add(1);
         let window_id = self.next_window_id;
@@ -910,10 +978,16 @@ impl CoordinatorState {
         match thread::Builder::new()
             .name(format!("explorer-lite-window-{window_id}"))
             .spawn(move || {
-                run_window_thread(ipc_hwnd_raw, window_id, cascade_step);
+                run_window_thread(ipc_hwnd_raw, window_id, is_duplicate, anchor_hwnd_raw);
             }) {
             Ok(handle) => {
-                self.threads.push((window_id, handle));
+                // `hwnd_raw` starts at 0 because the window hasn't been created/shown yet;
+                // `handle_window_activated` fills it in on the window's first `WM_ACTIVATE`.
+                self.threads.push(WindowEntry {
+                    id: window_id,
+                    hwnd_raw: 0,
+                    handle,
+                });
             }
             Err(err) => {
                 log::error!("Failed to spawn window thread: {err}");
@@ -921,14 +995,31 @@ impl CoordinatorState {
         }
     }
 
+    /// Records a window's HWND and moves it to the back of `self.threads` so it becomes the
+    /// cascade anchor for the next new window.
+    fn handle_window_activated(&mut self, window_id: usize, hwnd_raw: usize) {
+        if let Some(pos) = self.threads.iter().position(|entry| entry.id == window_id) {
+            let mut entry = self.threads.remove(pos);
+            // NOTE: Do NOT remove this assignment — this is the ONLY place where `entry.hwnd_raw`
+            // is filled in for the coordinator's window roster!
+            // - On spawn (`spawn_window_thread`), the window hasn't been created yet, so `hwnd_raw`
+            //   starts as `0`.
+            // - First `WM_ACTIVATE` (when the window is first shown): `entry.hwnd_raw == 0`, so we
+            //   record the real `HWND` here.
+            // - Later `WM_ACTIVATE`s (user switching back to this window): `entry.hwnd_raw` is
+            //   already set, so we skip rewriting it and only move `entry` to the back of `self.threads`.
+            if entry.hwnd_raw == 0 {
+                entry.hwnd_raw = hwnd_raw;
+            }
+            self.threads.push(entry);
+        }
+    }
+
     /// Handles a `WM_APP_WINDOW_EXITED` message from a closing window thread.
     fn handle_window_exited(&mut self, ipc_hwnd: HWND, window_id: usize) {
-        // Find this window's index (`pos`) in the roster using its `window_id`.
-        if let Some(pos) = self.threads.iter().position(|(id, _)| *id == window_id) {
-            // `remove(pos)` moves `(window_id, handle)` out of the `Vec` (it does NOT drop or kill the thread).
-            let (_, handle) = self.threads.remove(pos);
-            // Wait until Windows confirms this thread has completely exited and release its resources.
-            let _ = handle.join();
+        if let Some(pos) = self.threads.iter().position(|entry| entry.id == window_id) {
+            let entry = self.threads.remove(pos);
+            let _ = entry.handle.join();
         }
 
         // If the roster is now empty (the last open window just closed), tear down the hidden
@@ -942,8 +1033,8 @@ impl CoordinatorState {
     }
 
     fn join_all(&mut self) {
-        for (_, handle) in self.threads.drain(..) {
-            let _ = handle.join();
+        for entry in self.threads.drain(..) {
+            let _ = entry.handle.join();
         }
     }
 }
@@ -987,9 +1078,11 @@ unsafe extern "system" fn ipc_wnd_proc(
                 state.spawn_window_thread(hwnd);
                 return LRESULT(0);
             }
+            WM_APP_WINDOW_ACTIVATED => {
+                state.handle_window_activated(wparam.0, lparam.0 as usize);
+                return LRESULT(0);
+            }
             WM_APP_WINDOW_EXITED => {
-                // `wparam.0` is the `window_id` of the window that closed (packed into `WPARAM`
-                // by `run_window_thread` right after its message loop ends).
                 state.handle_window_exited(hwnd, wparam.0);
                 return LRESULT(0);
             }
@@ -1052,7 +1145,12 @@ fn create_ipc_window(state: &mut CoordinatorState) -> Result<HWND> {
 }
 
 /// Runs one window's dedicated UI thread (`"explorer-lite-window-{window_id}"`).
-fn run_window_thread(ipc_hwnd_raw: usize, window_id: usize, cascade_step: Option<u32>) {
+fn run_window_thread(
+    ipc_hwnd_raw: usize,
+    window_id: usize,
+    is_duplicate: bool,
+    anchor_hwnd_raw: Option<usize>,
+) {
     let result = (|| -> Result<()> {
         // Install thread-local DWM transition hook and whitelist this UI thread for dark mode hooks.
         let _thread_hooks = HookGuard::install_thread_msg_preprocess_hook()?;
@@ -1061,7 +1159,7 @@ fn run_window_thread(ipc_hwnd_raw: usize, window_id: usize, cascade_step: Option
         let _ole = OleGuard::new()?;
 
         // Create and run the window's own message pump.
-        let controller = AppController::new(cascade_step);
+        let controller = AppController::new(ipc_hwnd_raw, window_id, is_duplicate, anchor_hwnd_raw);
         let window = MainWindow::create(controller)?;
         let _exit_code = window.run_message_loop()?;
         Ok(())
