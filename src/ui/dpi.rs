@@ -1,7 +1,10 @@
 //! DPI query helpers.
 
 use windows::Win32::Foundation::HWND;
-use windows::Win32::UI::HiDpi::{GetDpiForSystem, GetDpiForWindow};
+use windows::Win32::Graphics::Gdi::HMONITOR;
+use windows::Win32::UI::HiDpi::{
+    GetDpiForMonitor, GetDpiForSystem, GetDpiForWindow, MDT_EFFECTIVE_DPI,
+};
 
 /// Standard 100% scaling baseline DPI on Windows.
 pub const BASE_DPI: i32 = 96;
@@ -33,4 +36,38 @@ pub fn system_dpi() -> i32 {
 pub fn window_dpi(hwnd: HWND) -> i32 {
     let dpi = unsafe { GetDpiForWindow(hwnd) };
     if dpi == 0 { BASE_DPI } else { dpi as i32 }
+}
+
+/// Returns the effective DPI of the given monitor handle, falling back to [`system_dpi`].
+///
+/// Useful when computing placement coordinates before a window `HWND` exists (e.g., on the
+/// IPC coordinator thread while spawning a new window).
+///
+/// # Flow
+///
+/// ```text
+/// monitor_dpi(monitor)
+/// │
+/// ├── Query `GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y)`
+/// │    ├── `MDT_EFFECTIVE_DPI`: the actual scaling value Windows uses in Display Settings
+/// │    │     (e.g., 100% = 96, 150% = 144).
+/// │    │
+/// │    ├── `.is_ok()` && `dpi_x != 0` -> return `dpi_x as i32`
+/// │    │     (normal path: valid monitor DPI; `dpi_x != 0` guards against
+/// │    │      broken/unusual drivers returning 0 and causing div-by-zero or 0-sized layout)
+/// │    │
+/// │    └── `Err` (invalid handle / OS error) or `dpi_x == 0`
+/// │          -> fallback to `system_dpi()` (primary monitor DPI)
+/// ```
+pub fn monitor_dpi(monitor: HMONITOR) -> i32 {
+    let mut dpi_x = 0u32;
+    let mut dpi_y = 0u32;
+    if unsafe { GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &raw mut dpi_x, &raw mut dpi_y) }
+        .is_ok()
+        && dpi_x != 0
+    {
+        dpi_x as i32
+    } else {
+        system_dpi()
+    }
 }
