@@ -1,36 +1,47 @@
 # Window Cascade & Anchor Tracking
 
-When an Explorer Lite window is already open, new windows cascade diagonally down-right by **1 step** from the **last activated surviving window**'s normal (restored) position and size—even if that window is maximized or minimized—instead of offsetting from the saved registry placement.
+When an Explorer Lite window is already open, new windows cascade diagonally down-right by **1 step** from either:
+
+1. the **reserved target rect (`pending_anchor`)** of the most recently spawned window that has not finished its first `ShowWindow` / `WM_ACTIVATE` yet (so rapid consecutive launches cascade strictly step-by-step without overlapping), or
+2. the **last activated surviving window**'s normal (restored) position and size—even if that window is maximized or minimized—once no spawn is in flight.
 
 ---
 
-## Cross-Thread Anchor Tracking
+## Coordinator-Side Planning & Anchor Tracking
 
-`CoordinatorState.threads` doubles as an **activation-ordered roster**: when a window is first revealed (`ShowWindow` with `SW_SHOW` / `SW_SHOWMAXIMIZED`) and whenever it is later activated/focused, `WM_ACTIVATE` (`!= WA_INACTIVE`) fires, recording its `HWND` and moving it to the back of the `Vec`. When a window closes, it is removed, so the previous most recently activated surviving window automatically becomes the next anchor.
+All `WM_APP_NEW_WINDOW` requests are processed serially on the IPC coordinator thread. Computing `InitialPlacement` inside `spawn_window_thread()` before spawning each window thread eliminates the race where a second launch arrives before the previous window finishes `ShowWindow` and reports its `HWND`.
+
+- `CoordinatorState.threads` doubles as an **activation-ordered roster** (the back is always the most recently activated surviving window). See `handle_window_activated()` in [`src/main.rs`](../src/main.rs#L988) for how first vs. later activations update `hwnd_raw` and `pending_anchor`.
+- `CoordinatorState.pending_anchor` stores `Option<(window_id, RECT)>` for the most recently spawned window while it is still starting up. On `WM_APP_WINDOW_EXITED`, it is cleared if the exited window was the pending anchor.
+
+The sequence diagram below walks through an asynchronous rapid launch burst (Window 2 spawns before Window 1 finishes `ShowWindow`):
+
+- `rect_1`: target `RECT` computed for Window 1 (`window_id = 1`) from the saved registry placement (or centered on the primary monitor on first run).
+- `rect_2`: target `RECT` computed for Window 2 (`window_id = 2`) by cascading `+1 step` down-right from `rect_1`.
 
 ```mermaid
 sequenceDiagram
     autonumber
-    participant WinA as Window A UI Thread<br/>(window_id = 1)
     participant Coord as Coordinator Thread<br/>(ExplorerLiteIpcWClass)
-    participant WinB as Window B UI Thread<br/>(window_id = 2)
+    participant Win1 as Window 1 UI Thread<br/>(window_id = 1)
+    participant Win2 as Window 2 UI Thread<br/>(window_id = 2)
 
-    WinA->>WinA: WM_ACTIVATE (state != WA_INACTIVE)
-    WinA-->>Coord: PostMessageW(WM_APP_WINDOW_ACTIVATED, id = 1, hwnd_a)
-    Coord->>Coord: Record hwnd_a & move entry 1 to back of threads
+    Coord->>Coord: spawn_window_thread() (CoordinatorState.threads is empty) -> plan_first_window_placement() -> rect_1
+    Coord->>Coord: pending_anchor = Some((1, rect_1))
+    Coord->>Win1: run_window_thread(..., is_duplicate = false, InitialPlacement { rect_1, show_cmd })
 
-    Note over Coord: Later, user launches another window
-    Coord->>Coord: spawn_window_thread(): threads is non-empty -> is_duplicate = true
-    Coord->>Coord: anchor = last entry in threads with hwnd_raw != 0 (hwnd_a)
-    Coord->>WinB: run_window_thread(..., is_duplicate = true, anchor = Some(hwnd_a))
-    WinB->>WinB: AppController::new(..., is_duplicate, anchor_hwnd_raw)
-    Note right of WinB: Hidden window & AddressBar init -> posts WM_APP_LAYOUT
-    WinB->>WinB: on_app_message(WM_APP_LAYOUT) -> self.cascade_mode()
-    WinB->>WinB: restore_window_placement(hwnd_b, CascadeMode::FromAnchor(Some(hwnd_a)))
-    WinB->>WinB: Read hwnd_a normal rect (GetWindowPlacement) & apply to hwnd_b (SetWindowPlacement, SW_HIDE)
-    WinB->>WinB: cascade_window(hwnd_b): x += step_size, y += step_size in rcWork, or wrap to (work.left + step_size, work.top + step_size) (see Edge-Case Wrap Rule below)
+    Note over Coord: Second launch arrives before Window 1 finishes ShowWindow
+    Coord->>Coord: spawn_window_thread() (pending_anchor = Some((1, rect_1))) -> plan_cascaded_placement_from_rect(rect_1) -> rect_2
+    Coord->>Coord: pending_anchor = Some((2, rect_2))
+    Coord->>Win2: run_window_thread(..., is_duplicate = true, InitialPlacement { rect_2, SW_SHOW })
 
-    Note over WinA,Coord: If Window B is later activated, it moves to the back<br/>If Window B closes, Window A automatically becomes the back again
+    Win1->>Win1: on_app_message(WM_APP_LAYOUT) -> apply_window_placement(hwnd_1, rect_1) -> reveal_window()
+    Win1-->>Coord: PostMessageW(WM_APP_WINDOW_ACTIVATED, id = 1, hwnd_1)
+    Coord->>Coord: entry 1 hwnd_raw = hwnd_1 (id=1 != pending id=2, keep pending_anchor)
+
+    Win2->>Win2: on_app_message(WM_APP_LAYOUT) -> apply_window_placement(hwnd_2, rect_2) -> reveal_window()
+    Win2-->>Coord: PostMessageW(WM_APP_WINDOW_ACTIVATED, id = 2, hwnd_2)
+    Coord->>Coord: entry 2 hwnd_raw = hwnd_2 (id=2 == pending id=2, clear pending_anchor)
 ```
 
 ---
@@ -39,34 +50,33 @@ sequenceDiagram
 
 ```mermaid
 flowchart TD
-    Start["restore_window_placement(hwnd, cascade_mode)"] --> Mode{"cascade_mode"}
+    Start["spawn_window_thread()<br/>on Coordinator Thread"] --> Empty{"Is CoordinatorState<br/>.threads empty?"}
 
-    Mode -- "CascadeMode::None (first window)" --> TryReg1["try_restore_window_placement(hwnd)"]
-    TryReg1 -- "Found in registry" --> RetSaved["Return saved show_cmd (SW_SHOW / SW_SHOWMAXIMIZED)"]
-    TryReg1 -- "No saved WindowPlacement in registry (first run) / invalid data" --> Center1["center_window(hwnd) -> return SW_SHOW"]
+    Empty -- "Yes (first window)" --> First["plan_first_window_<br/>placement()<br/>Load HKCU registry<br/>(workspace -> screen)<br/>or centered_default_rect()"]
+    First --> Reserve["Save pending_anchor =<br/>Some((window_id, plan.rect))<br/>Pass InitialPlacement<br/>to run_window_thread()"]
 
-    Mode -- "CascadeMode::FromAnchor(anchor)" --> HasAnchor{"anchor is Some(hwnd)<br/>and Get/SetWindowPlacement ok?"}
-    HasAnchor -- "Yes" --> Cascade1["cascade_window(hwnd): +1 step_size"]
-    Cascade1 --> RetShow["Return SW_SHOW"]
+    Empty -- "No (subsequent window)" --> Pending{"Is pending_anchor<br/>Some((_, pending_rect))?"}
+    Pending -- "Yes (burst in flight)" --> FromRect["plan_cascaded_placement_<br/>from_rect(pending_rect)<br/>cascade_rect() -> SW_SHOW"]
+    FromRect --> Reserve
 
-    HasAnchor -- "No (anchor missing or closed)" --> TryReg2["Fallback: try_restore_window_placement(hwnd)"]
-    TryReg2 -- "Found in registry" --> CheckMax{"Is show_cmd == SW_SHOWMAXIMIZED"}
-    TryReg2 -- "No saved WindowPlacement in registry (first run) / invalid data" --> Center2["center_window(hwnd)"]
-    Center2 --> Cascade2["cascade_window(hwnd): +1 step_size"]
-    CheckMax -- "No" --> Cascade2
-    CheckMax -- "Yes" --> RetMax["Return SW_SHOWMAXIMIZED"]
-    Cascade2 --> RetFallback["Return SW_SHOW"]
+    Pending -- "No (all windows shown)" --> FromAnchor["plan_cascaded_placement_<br/>from_anchor(last_live_hwnd)"]
+    FromAnchor --> HasAnchor{"Did GetWindowPlacement<br/>succeed?"}
+    HasAnchor -- "Yes" --> CascadeAnchor["plan_cascaded_placement_<br/>from_rect(normal_rect)<br/>-> SW_SHOW"]
+    HasAnchor -- "No" --> Fallback["plan_first_window_<br/>placement()<br/>If SW_SHOWMAXIMIZED<br/>return it, else<br/>cascade_rect() -> SW_SHOW"]
+    CascadeAnchor --> Reserve
+    Fallback --> Reserve
 ```
 
-### Edge-Case Wrap Rule (`cascade_window`)
+### Edge-Case Wrap Rule (`cascade_rect`)
 
 ```mermaid
 flowchart LR
-    Rect["GetWindowRect(hwnd) -> (left, top, width, height)"] --> Step["step_size = SM_CYCAPTION + SM_CYSIZEFRAME + SM_CXPADDEDBORDER (at window DPI)"]
+    Rect["base_rect (screen coords)<br/>(left, top, width, height)"] --> Monitor["MonitorFromRect + GetMonitorInfoW<br/>dpi = monitor_dpi(monitor)"]
+    Monitor --> Step["step_size = SM_CYCAPTION + SM_CYSIZEFRAME + SM_CXPADDEDBORDER (at monitor DPI)"]
     Step --> Bounds["max_x = (work.right - width).max(work.left)<br/>max_y = (work.bottom - height).max(work.top)"]
     Bounds --> Try["x = left + step_size<br/>y = top + step_size"]
-    Try --> Overflow{"x > max_x or y > max_y?"}
-    Overflow -- "No" --> Apply["SetWindowPos(hwnd, x, y, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE)"]
+    Try --> Overflow{"Is x > max_x or y > max_y?"}
+    Overflow -- "No" --> Result["RECT { left: x, top: y, right: x + width, bottom: y + height }"]
     Overflow -- "Yes" --> Wrap["x = (work.left + step_size).min(max_x)<br/>y = (work.top + step_size).min(max_y)"]
-    Wrap --> Apply
+    Wrap --> Result
 ```

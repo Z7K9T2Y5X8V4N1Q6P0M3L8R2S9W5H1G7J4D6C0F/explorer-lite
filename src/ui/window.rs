@@ -1,7 +1,7 @@
 //! Win32 window management and safe message routing.
 
 use crate::core::theme;
-use crate::ui::dpi::{BASE_DPI, system_dpi, window_dpi};
+use crate::ui::dpi::{BASE_DPI, window_dpi};
 use std::cell::Cell;
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, RECT, TRUE, WPARAM};
 use windows::Win32::Graphics::Gdi::{
@@ -23,9 +23,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::{BOOL, PCWSTR, Result, w};
 
 const WINDOW_CLASS_NAME: PCWSTR = w!("ExplorerLiteWClass");
-const DEFAULT_WINDOW_TITLE: PCWSTR = w!("Explorer Lite");
-const DEFAULT_WINDOW_WIDTH: i32 = 1139;
-const DEFAULT_WINDOW_HEIGHT: i32 = 600;
+
+pub(crate) const DEFAULT_WINDOW_WIDTH: i32 = 1139;
+pub(crate) const DEFAULT_WINDOW_HEIGHT: i32 = 600;
+
 const BASE_MIN_TRACK_WIDTH: i32 = 161;
 const BASE_MIN_TRACK_HEIGHT: i32 = 243;
 
@@ -105,10 +106,6 @@ impl<H: WindowHandler + 'static> MainWindow<H> {
             let _ = RegisterClassExW(&raw const wnd_class);
         }
 
-        let dpi = system_dpi();
-        let default_width = DEFAULT_WINDOW_WIDTH * dpi / BASE_DPI;
-        let default_height = DEFAULT_WINDOW_HEIGHT * dpi / BASE_DPI;
-
         let style = WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN;
         let ex_style = WS_EX_APPWINDOW | WS_EX_WINDOWEDGE;
 
@@ -122,17 +119,17 @@ impl<H: WindowHandler + 'static> MainWindow<H> {
             CreateWindowExW(
                 ex_style,
                 WINDOW_CLASS_NAME,
-                DEFAULT_WINDOW_TITLE,
+                PCWSTR::null(),
                 style,
                 CW_USEDEFAULT,
                 CW_USEDEFAULT,
-                default_width,
-                default_height,
+                CW_USEDEFAULT,
+                CW_USEDEFAULT,
                 None,
                 None,
                 Some(hinstance),
                 Some(handler_ptr.cast()),
-            )?
+            )? // -> on_create()
         };
 
         Ok(Self {
