@@ -163,8 +163,10 @@ fn read_anchor_normal_rect(anchor_hwnd: HWND) -> Option<RECT> {
 /// │    │   (window was minimized from a maximized state, so restore it maximized)
 /// │    └── anything else    -> SW_SHOW
 /// │
-/// └── 5. Convert workspace rect to screen coordinates:
-///      └── workspace_rect_to_screen_rect(wp.rcNormalPosition)
+/// └── 5. Convert workspace rect to screen coordinates & clamp into an online monitor:
+///      ├── `workspace_rect_to_screen_rect(wp.rcNormalPosition)`
+///      └── `clamp_rect_to_work_area(...)` (falls back to the primary monitor if a previously
+///          used secondary monitor was disconnected)
 ///          -> return Some(InitialPlacement { rect, show_cmd })
 /// ```
 fn load_saved_placement() -> Option<InitialPlacement> {
@@ -198,15 +200,96 @@ fn load_saved_placement() -> Option<InitialPlacement> {
     };
 
     Some(InitialPlacement {
-        // `GetWindowRect` gives screen coords directly, but loses the restored size
-        // when maximized and returns `-32000` when minimized. Only `GetWindowPlacement`
-        // keeps the real restored rect in both states, but Windows saves it in workspace
-        // coords. Convert it once right here so `InitialPlacement.rect` is always in
-        // screen coords — otherwise placement and cascade bounds go off when the taskbar
-        // is on the left or top.
-        rect: workspace_rect_to_screen_rect(wp.rcNormalPosition),
+        rect: clamp_rect_to_work_area(workspace_rect_to_screen_rect(wp.rcNormalPosition)),
         show_cmd,
     })
+}
+
+/// Clamps a screen-coordinate rectangle into an online monitor's work area (`rcWork`).
+///
+/// # Why this is needed (and why the other helpers don't cover it)
+///
+/// ```text
+/// Suppose you dragged the window onto a secondary monitor (`left = 2200`), closed the app,
+/// then unplugged that monitor and reopened on primary (`0..1920`):
+/// ├── `workspace_rect_to_screen_rect()`: calls `MonitorFromRect(..., MONITOR_DEFAULTTOPRIMARY)`,
+/// │     which only PICKS the primary monitor to add the taskbar origin offset (`offset_x` /
+/// │     `offset_y`) — it does not clamp, so `2200` is returned still off-screen.
+/// ├── `cascade_rect()`: DOES rescue off-screen rects (via `max_x`/`max_y` wrap to `(0, 0)`),
+/// │     but the FIRST window (and the `SW_SHOWMAXIMIZED` fallback) skips `cascade_rect()`!
+/// └── `apply_window_placement()`: uses `SetWindowPos` (literal), NOT `SetWindowPlacement`
+///       (smart). Passing `2200` to `SetWindowPos` opens the window invisibly off-screen.
+/// So `load_saved_placement()` calls this helper to pull saved rects back into `rcWork`.
+/// ```
+///
+/// # How it works
+///
+/// ```text
+/// │
+/// ├── 1. Pick an online monitor for `rect` (`MonitorFromRect`):
+/// │    "Intersects" means `rect` overlaps a monitor's screen area by at least 1 pixel.
+/// │    Think of all monitors stitched together as one big canvas:
+/// │
+/// │    Primary (0..1920)            Secondary (1920..3840)
+/// │    ┌───────────────────┐      ┌───────────────────┐
+/// │    │                   │      │                   │
+/// │    │             ┌─────┼──┐   │     ┌────────┐    │
+/// │    │             │  A  │  │   │     │   B    │    │
+/// │    │             └─────┼──┘   │     └────────┘    │
+/// │    └───────────────────┘      └───────────────────┘
+/// │
+/// │    ├── Inside one monitor (or touching a corner) -> uses that monitor.
+/// │    ├── Straddles two monitors (like A above, overlapping both primary and secondary)
+/// │    │     -> uses whichever monitor has the larger overlapping area.
+/// │    └── Overlaps NO online monitor (like B above, saved on a secondary monitor that
+/// │          was later unplugged) -> `MONITOR_DEFAULTTOPRIMARY` selects the primary
+/// │          monitor's `rcWork`, so step 4 pulls the window back into primary.
+/// │
+/// ├── 2. Query its usable work area (`GetMonitorInfoW` -> `info.rcWork`, excludes taskbar):
+/// │    └── Fail -> return `rect` untouched.
+/// │
+/// ├── 3. Compute the max allowed `(left, top)` origin (`max_x`, `max_y`):
+/// │    (Example: 1920 × 1080 monitor minus 40px bottom taskbar -> `rcWork` is `0..1920` × `0..1040`;
+/// │     window size is `width = 1000`, `height = 600`.)
+/// │    ├── `max_x = (work.right - width).max(work.left)`   (e.g. `1920 - 1000 = 920`)
+/// │    └── `max_y = (work.bottom - height).max(work.top)`  (e.g. `1040 - 600 = 440`)
+/// │        (`.max(work.left/top)` keeps the window's top-left corner / title bar pinned at
+/// │         the work area origin when window > screen, and also avoids `clamp()` panicking
+/// │         on `min > max`.)
+/// │
+/// └── 4. Clamp `(left, top)` into `[work.left..=max_x]` / `[work.top..=max_y]`:
+///      ├── Using the example above (`[0..=920]` for x, `[0..=440]` for y):
+///      │   ├── `left = -500` -> `0`    (off left edge -> pulled right to 0)
+///      │   ├── `left = 300`  -> `300`  (already inside -> unchanged)
+///      │   └── `left = 2200` -> `920`  (off right edge -> pulled left to 920)
+///      └── Rebuild `RECT { left: x, top: y, right: x + width, bottom: y + height }`
+///          (moves the window back on-screen without changing its size).
+/// ```
+fn clamp_rect_to_work_area(rect: RECT) -> RECT {
+    let monitor = unsafe { MonitorFromRect(&raw const rect, MONITOR_DEFAULTTOPRIMARY) };
+    let mut info = MONITORINFO {
+        cbSize: size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    if !unsafe { GetMonitorInfoW(monitor, &raw mut info) }.as_bool() {
+        return rect;
+    }
+
+    let work = info.rcWork;
+    let width = rect.right - rect.left;
+    let height = rect.bottom - rect.top;
+    let max_x = (work.right - width).max(work.left);
+    let max_y = (work.bottom - height).max(work.top);
+
+    let x = rect.left.clamp(work.left, max_x);
+    let y = rect.top.clamp(work.top, max_y);
+
+    RECT {
+        left: x,
+        top: y,
+        right: x + width,
+        bottom: y + height,
+    }
 }
 
 /// Converts a `WINDOWPLACEMENT::rcNormalPosition` (workspace coordinates) into screen coordinates.

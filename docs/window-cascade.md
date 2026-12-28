@@ -52,7 +52,7 @@ sequenceDiagram
 flowchart TD
     Start["spawn_window_thread()<br/>on Coordinator Thread"] --> Empty{"Is CoordinatorState<br/>.threads empty?"}
 
-    Empty -- "Yes (first window)" --> First["plan_first_window_<br/>placement()<br/>Load HKCU registry<br/>(workspace -> screen)<br/>or centered_default_rect()"]
+    Empty -- "Yes (first window)" --> First["plan_first_window_<br/>placement()<br/>Load HKCU registry<br/>(workspace -> screen,<br/>clamp to online monitor)<br/>or centered_default_rect()"]
     First --> Reserve["Save pending_anchor =<br/>Some((window_id, plan.rect))<br/>Pass InitialPlacement<br/>to run_window_thread()"]
 
     Empty -- "No (subsequent window)" --> Pending{"Is pending_anchor<br/>Some((_, pending_rect))?"}
