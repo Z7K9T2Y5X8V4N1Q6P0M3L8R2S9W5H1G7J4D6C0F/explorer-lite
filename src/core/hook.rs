@@ -1,6 +1,6 @@
 //! Process-level Detour hooks for enforcing classic Win32 appearance and menus.
 
-use crate::core::{iat, theme};
+use crate::core::theme;
 use crate::shell::browser::contains_ascii_ignore_case;
 use core::slice;
 use retour::RawDetour;
@@ -32,14 +32,12 @@ use windows::Win32::System::LibraryLoader::{
     GetModuleHandleW, GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
 };
 use windows::Win32::System::Registry::REG_DWORD;
-use windows::Win32::System::SystemInformation::OSVERSIONINFOW;
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::Controls::{DRAWITEMSTRUCT, ODT_MENU};
 use windows::Win32::UI::WindowsAndMessaging::{
     CWPSTRUCT, CallNextHookEx, GA_ROOT, GCLP_HBRBACKGROUND, GetAncestor, GetClassLongPtrW,
     GetClassNameW, GetClientRect, HHOOK, HMENU, MENUITEMINFOW, MFT_OWNERDRAW, MIIM_FTYPE,
-    SM_CYFIXEDFRAME, SetWindowsHookExW, UnhookWindowsHookEx, WH_CALLWNDPROC, WM_CREATE,
-    WM_DRAWITEM, WM_ERASEBKGND,
+    SetWindowsHookExW, UnhookWindowsHookEx, WH_CALLWNDPROC, WM_CREATE, WM_DRAWITEM, WM_ERASEBKGND,
 };
 use windows::core::{BOOL, Error, GUID, HRESULT, PCSTR, PCWSTR, Result, s, w};
 
@@ -88,9 +86,7 @@ type FnCoGetClassObject = unsafe extern "system" fn(
     ppv: *mut *mut c_void,
 ) -> HRESULT;
 
-type FnRtlGetVersion = unsafe extern "system" fn(*mut OSVERSIONINFOW) -> NTSTATUS;
 type FnMenuItemInfoW = unsafe extern "system" fn(HMENU, u32, BOOL, *const MENUITEMINFOW) -> BOOL;
-type FnGetSystemMetricsForDpi = unsafe extern "system" fn(index: i32, dpi: u32) -> i32;
 type FnGetSysColor = unsafe extern "system" fn(index: i32) -> u32;
 type FnGetSysColorBrush = unsafe extern "system" fn(index: i32) -> HBRUSH;
 type FnGetThemeSysColor = unsafe extern "system" fn(htheme: isize, color_id: i32) -> u32;
@@ -139,8 +135,6 @@ static HOOK_DRAW_FRAME_CONTROL: OnceLock<RawDetour> = OnceLock::new();
 static HOOK_FILL_RECT: OnceLock<RawDetour> = OnceLock::new();
 static HOOK_INVERT_RECT: OnceLock<RawDetour> = OnceLock::new();
 static HOOK_DEF_WINDOW_PROC_W: OnceLock<RawDetour> = OnceLock::new();
-
-static ORIG_GET_SYSTEM_METRICS_FOR_DPI: OnceLock<FnGetSystemMetricsForDpi> = OnceLock::new();
 
 /// RAII guard that installs process-wide Detour hooks and thread-level DWM hooks.
 #[derive(Debug, Default)]
@@ -243,9 +237,6 @@ impl HookGuard {
             hooked_insert_menu_item_w as *const (),
             &HOOK_INSERT_MENU_ITEM_INFO,
         )?;
-        if is_windows_10() {
-            install_explorer_frame_metrics_iat_hook()?;
-        }
         install_detour(
             w!("combase.dll"),
             s!("CoCreateInstance"),
@@ -289,28 +280,6 @@ impl HookGuard {
             wnd_msg_preprocess_hook: Some(wnd_msg_preprocess_hook),
         })
     }
-}
-
-/// Returns `true` on Windows 10 (`10.0.<22000`) via `ntdll!RtlGetVersion`, skipping Windows 11 (`>= 22000`).
-///
-/// NOTE: Alternative approaches to shrink the Windows 11 address bar are omitted for now as they cause abnormal icon heights.
-fn is_windows_10() -> bool {
-    let Ok(ntdll) = (unsafe { GetModuleHandleW(w!("ntdll.dll")) }) else {
-        return false;
-    };
-    let Some(proc_addr) = (unsafe { GetProcAddress(ntdll, s!("RtlGetVersion")) }) else {
-        return false;
-    };
-
-    let rtl_get_version: FnRtlGetVersion = unsafe { std::mem::transmute(proc_addr) };
-    let mut info = OSVERSIONINFOW {
-        dwOSVersionInfoSize: size_of::<OSVERSIONINFOW>() as u32,
-        ..Default::default()
-    };
-
-    unsafe { rtl_get_version(&raw mut info) }.is_ok()
-        && info.dwMajorVersion == 10
-        && info.dwBuildNumber < 22_000
 }
 
 fn ensure_module_loaded(module: PCWSTR) -> Result<HMODULE> {
@@ -806,59 +775,6 @@ fn strip_owner_draw_and_forward(
     }
 
     unsafe { original(hmenu, item, by_position, lpmii) }
-}
-
-/// Hooks `GetSystemMetricsForDpi` ONLY inside `ExplorerFrame.dll` to shrink the bloated address bar.
-///
-/// # Why do this?
-///
-/// Since Windows 10 1909, `ExplorerFrame.dll` asks for `SM_CYFIXEDFRAME` to add extra top/bottom
-/// padding to the address bar. We lie and return `0` ONLY to `ExplorerFrame.dll` to restore the
-/// compact Win7 height, while forwarding all other queries to the real Windows API.
-///
-/// # Steps
-///
-/// ```text
-/// ├── 1. Look up and save the real user32!GetSystemMetricsForDpi address via GetProcAddress
-/// │      (our fallback so non-border queries still work normally).
-/// └── 2. Patch ExplorerFrame.dll's IAT phonebook to point to hooked_get_system_metrics_for_dpi.
-/// ```
-fn install_explorer_frame_metrics_iat_hook() -> Result<()> {
-    if ORIG_GET_SYSTEM_METRICS_FOR_DPI.get().is_none() {
-        let user32 = ensure_module_loaded(w!("user32.dll"))?;
-        let proc_addr = unsafe { GetProcAddress(user32, s!("GetSystemMetricsForDpi")) }
-            .ok_or_else(Error::from_thread)?;
-        let original: FnGetSystemMetricsForDpi = unsafe { std::mem::transmute(proc_addr) };
-        ORIG_GET_SYSTEM_METRICS_FOR_DPI.set(original).map_err(|_| {
-            Error::new(
-                E_FAIL,
-                "ORIG_GET_SYSTEM_METRICS_FOR_DPI already initialized",
-            )
-        })?;
-    }
-
-    let explorer_frame = ensure_module_loaded(w!("ExplorerFrame.dll"))?;
-    let patched = iat::patch_import_by_name(
-        explorer_frame,
-        c"GetSystemMetricsForDpi",
-        hooked_get_system_metrics_for_dpi as *const (),
-    )?;
-    log::debug!("Patched {patched} ExplorerFrame.dll IAT entry(s) for GetSystemMetricsForDpi");
-    Ok(())
-}
-
-unsafe extern "system" fn hooked_get_system_metrics_for_dpi(index: i32, dpi: u32) -> i32 {
-    // Returning 0 for `SM_CYFIXEDFRAME` prevents Windows 10 1909+ ExplorerFrame from
-    // adding extra vertical padding to the address bar, restoring the compact Windows 7 height.
-    if index == SM_CYFIXEDFRAME.0 {
-        return 0;
-    }
-
-    if let Some(&original) = ORIG_GET_SYSTEM_METRICS_FOR_DPI.get() {
-        return unsafe { original(index, dpi) };
-    }
-
-    0
 }
 
 /// Intercepts the 4 core Win32 system color & brush queries (`GetSysColor*` / `GetThemeSysColor*`).
