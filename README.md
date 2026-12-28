@@ -10,9 +10,13 @@
 Combines native Windows Shell components with in-process Win32 API hooks to restore a fast, zero-bloat, Win32 Classic browsing experience on Windows 10+.
 
 <details>
-<summary>Screenshot</summary>
+<summary>Screenshots</summary>
 
-![Explorer Lite](assets/screenshot.png)
+**Light Mode**
+![Explorer Lite - Light Mode](assets/screenshot_light.png)
+
+**Dark Mode (Beta)**
+![Explorer Lite - Dark Mode (Beta)](assets/screenshot_dark.png)
 
 </details>
 
