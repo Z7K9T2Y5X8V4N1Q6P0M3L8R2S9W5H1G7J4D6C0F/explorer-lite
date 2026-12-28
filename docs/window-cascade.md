@@ -75,8 +75,11 @@ flowchart LR
     Monitor --> Step["step_size = SM_CYCAPTION + SM_CYSIZEFRAME + SM_CXPADDEDBORDER (at monitor DPI)"]
     Step --> Bounds["max_x = (work.right - width).max(work.left)<br/>max_y = (work.bottom - height).max(work.top)"]
     Bounds --> Try["x = left + step_size<br/>y = top + step_size"]
-    Try --> Overflow{"Is x > max_x or y > max_y?"}
-    Overflow -- "No" --> Result["RECT { left: x, top: y, right: x + width, bottom: y + height }"]
-    Overflow -- "Yes" --> Wrap["x = (work.left + step_size).min(max_x)<br/>y = (work.top + step_size).min(max_y)"]
-    Wrap --> Result
+    Try --> OverflowY{"Is y < work.top<br/>or y > max_y?"}
+    OverflowY -- "Yes" --> WrapY["y = work.top<br/>(keep x advancing rightward)"]
+    OverflowY -- "No" --> OverflowX{"Is x < work.left<br/>or x > max_x?"}
+    WrapY --> OverflowX
+    OverflowX -- "Yes" --> WrapBoth["x = work.left<br/>y = work.top"]
+    OverflowX -- "No" --> Result["RECT { left: x, top: y,<br/>right: x + width,<br/>bottom: y + height }"]
+    WrapBoth --> Result
 ```

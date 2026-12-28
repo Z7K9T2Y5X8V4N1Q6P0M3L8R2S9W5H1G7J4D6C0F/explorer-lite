@@ -331,9 +331,6 @@ fn centered_default_rect() -> RECT {
 
 /// Shifts `base_rect` diagonally down-right by 1 cascade step within its monitor's work area.
 ///
-/// If shifting pushes the window past `rcWork`, wraps back to the top-left corner of `rcWork`
-/// offset by 1 step (clamped to keep the window fully inside `rcWork`).
-///
 /// # How it works
 ///
 /// ```text
@@ -356,13 +353,26 @@ fn centered_default_rect() -> RECT {
 /// │        (`.max(work.left/top)` clamps to the origin if the window is wider/taller than `rcWork`.)
 /// │        (See `assets/window-cascade/cascade-max-x.png` and `assets/window-cascade/cascade-max-y.png`)
 /// │
-/// └── 5. Shift +1 step down-right, OR wrap back to top-left if it hits the edge:
+/// └── 5. Shift +1 step down-right with a two-level wrap rule:
+///      ├── Screen work area (excluding taskbar):
+///      │   ┌──────────────────────────────────┐
+///      │   │ [1]   [6]                        │  ← [5] hits the bottom edge, so [6] jumps
+///      │   │   [2]   [7]                      │    back to the top while x keeps advancing right
+///      │   │     [3]   [8]                    │
+///      │   │       [4]   [9]                  │  ← if the next step hits the right edge,
+///      │   │         [5]   [10]               │    reset back to [1] at the top-left corner
+///      │   └──────────────────────────────────┘
 ///      ├── Normal case (e.g. anchor at `(100, 100)`, `step_size = 31`, `max_x = 920`, `max_y = 440`):
-///      │   `x = 100 + 31 = 131`, `y = 100 + 31 = 131` (fits -> keep it).
-///      └── Overflow case (e.g. anchor at `(900, 420)`, `step_size = 31`, `max_x = 920`, `max_y = 440`):
-///          `x = 931 > 920` or `y = 451 > 440` -> hits the edge!
-///          Wrap to `(work.left + step_size, work.top + step_size)` (e.g. `(31, 31)`),
-///          clamped with `.min(max_x)` / `.min(max_y)` so it never overflows `rcWork`.
+///      │   `x = 131`, `y = 131` (fits -> keep it).
+///      ├── Level 1: hit the bottom edge (vertical overflow, `y > max_y` or `y < work.top`):
+///      │   pull `y` back to `work.top`, while still advancing `x` right by 1 step
+///      │   (starts a new diagonal column from the top).
+///      ├── Level 2: hit the right edge (horizontal overflow, `x > max_x` or `x < work.left`):
+///      │   reset both `x = work.left` and `y = work.top`
+///      │   (screen is full -> restart cascading from the top-left corner).
+///      └── (Note: `y < work.top` and `x < work.left` are edge-case guards — if the anchor window
+///           was previously dragged off the top/left edge and stays negative after +1 step,
+///           the same pull-back rule brings it back inside the work area.)
 /// ```
 fn cascade_rect(base_rect: RECT) -> RECT {
     let monitor = unsafe { MonitorFromRect(&raw const base_rect, MONITOR_DEFAULTTOPRIMARY) };
@@ -393,9 +403,12 @@ fn cascade_rect(base_rect: RECT) -> RECT {
 
     let mut x = base_rect.left + step_size;
     let mut y = base_rect.top + step_size;
-    if x > max_x || y > max_y {
-        x = (work.left + step_size).min(max_x);
-        y = (work.top + step_size).min(max_y);
+    if y < work.top || y > max_y {
+        y = work.top;
+    }
+    if x < work.left || x > max_x {
+        x = work.left;
+        y = work.top;
     }
 
     RECT {
