@@ -22,7 +22,17 @@ Combines native Windows Shell components with in-process Win32 API hooks to rest
 
 ## Installation
 
-Download the latest `explorer-lite.exe` from the [Releases](https://github.com/Z7K9T2Y5X8V4N1Q6P0M3L8R2S9W5H1G7J4D6C0F/explorer-lite/releases) page and run it directly.
+You can download the app from the Microsoft Store:
+
+<a href="https://apps.microsoft.com/detail/9p4wdc22zpq7?hl=en-US">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="https://get.microsoft.com/images/en-us%20dark.svg" />
+    <source media="(prefers-color-scheme: light)" srcset="https://get.microsoft.com/images/en-us%20light.svg" />
+    <img src="https://get.microsoft.com/images/en-us%20dark.svg" width="200" alt="Get it from Microsoft" />
+  </picture>
+</a>
+
+Alternatively, download the latest `explorer-lite.exe` from the [Releases](https://github.com/Z7K9T2Y5X8V4N1Q6P0M3L8R2S9W5H1G7J4D6C0F/explorer-lite/releases) page and run it directly.
 
 ## Building from Source
 
