@@ -19,7 +19,12 @@ src/
 │   └── events.rs      # Thread-safe EventQueue waking the window via WM_APP_EVENT
 ├── core/
 │   ├── com.rs         # RAII OLE/COM initialization guard (OleGuard)
-│   ├── hook.rs        # Process-wide & thread-local detours (theme, menu, COM, NT registry)
+│   ├── hook.rs        # HookGuard, install_detour, and WH_CALLWNDPROC preprocess hook
+│   ├── hook/
+│   │   ├── com.rs     # CoCreateInstance / CoGetClassObject CLSID redirection
+│   │   ├── dark_draw.rs # SysColor, GDI border/control painting, and DefWindowProcW hooks
+│   │   ├── menu.rs    # Classic menu hooks stripping MFT_OWNERDRAW
+│   │   └── nt.rs      # NtOpenSection (\ThemeSection) & NtQueryValueKey
 │   ├── iat.rs         # IAT hooking helper
 │   ├── input.rs       # Keyboard modifier helpers
 │   └── theme.rs       # System dark/light mode detection and dark color palette

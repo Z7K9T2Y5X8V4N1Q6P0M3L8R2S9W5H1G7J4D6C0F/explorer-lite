@@ -220,7 +220,7 @@ impl<H: WindowHandler + 'static> MainWindow<H> {
                 // Handle dark-mode erases for uncovered main-window areas (e.g., top address bar
                 // strip before it attaches or during async resize lag).
                 // Shell child controls (IExplorerBrowser / file view) are covered separately by
-                // `hooked_def_window_proc_w` in `src/core/hook.rs`.
+                // `hooked_def_window_proc_w` in `src/core/hook/dark_draw.rs`.
                 // (Light mode falls through to DefWindowProcW using `class_background_brush()`.)
                 WM_ERASEBKGND => {
                     if wparam.0 != 0
