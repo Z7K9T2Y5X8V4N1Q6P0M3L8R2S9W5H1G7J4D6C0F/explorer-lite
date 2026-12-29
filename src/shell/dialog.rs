@@ -869,7 +869,7 @@ impl IFileDialogEvents_Impl for DialogEvents_Impl {
                 };
             }
             // Swallow the echo `OnFolderChange` from our own `set_folder()` call
-            // (see `AppController::drain_events` in `src/main.rs` for the full echo-suppression flow).
+            // (see `AppController::drain_events` in `src/app/controller.rs` for the full echo-suppression flow).
             //
             // Why we MUST compare the exact folder instead of using a simple `bool` flag:
             // Because `SetFolder` runs asynchronously on this STA thread, a fast user might click

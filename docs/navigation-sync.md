@@ -110,7 +110,7 @@ Both routes break the loop using explicit echo tokens (`ignore_next_browse_echo`
 
 Worse, if `current_folder` were updated before `BrowseToObject` succeeded, the address bar and window title would show the new folder while the file list remained stuck on the old folder (or got corrupted).
 
-To prevent this, [`ShellBrowser`](../src/shell/browser.rs) tracks in-flight navigation via an `AtomicBool` (`OnNavigationPending` sets `true`; `OnNavigationComplete` and `OnNavigationFailed` set `false`), and [`AppController::browse_or_defer`](../src/main.rs) handles busy states in two steps:
+To prevent this, [`ShellBrowser`](../src/shell/browser.rs) tracks in-flight navigation via an `AtomicBool` (`OnNavigationPending` sets `true`; `OnNavigationComplete` and `OnNavigationFailed` set `false`), and [`AppController::browse_or_defer`](../src/app/controller.rs) handles busy states in two steps:
 
 1. **Defer instead of forcing**: When `is_navigating()` is `true` (or `BrowseToObject` returns `ERROR_BUSY`), it stores the target in `pending_browse` without touching `current_folder`.
 2. **Coalesce to the latest target**: If rapid events `A -> B -> C` arrive while `ShellBrowser` is busy, `pending_browse` is overwritten each time so only `C` remains. Once the active navigation finishes (or fails), `flush_pending_browse()` dispatches `C`.

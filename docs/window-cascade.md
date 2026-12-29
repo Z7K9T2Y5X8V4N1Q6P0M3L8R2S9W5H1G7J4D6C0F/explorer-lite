@@ -11,7 +11,7 @@ When an Explorer Lite window is already open, new windows cascade diagonally dow
 
 All `WM_APP_NEW_WINDOW` requests are processed serially on the IPC coordinator thread. Computing `InitialPlacement` inside `spawn_window_thread()` before spawning each window thread eliminates the race where a second launch arrives before the previous window finishes `ShowWindow` and reports its `HWND`.
 
-- `CoordinatorState.threads` doubles as an **activation-ordered roster** (the back is always the most recently activated surviving window). See `handle_window_activated()` in [`src/main.rs`](../src/main.rs#L988) for how first vs. later activations update `hwnd_raw` and `pending_anchor`.
+- `CoordinatorState.threads` doubles as an **activation-ordered roster** (the back is always the most recently activated surviving window). See `handle_window_activated()` in [`src/app/coordinator.rs`](../src/app/coordinator.rs#L111) for how first vs. later activations update `hwnd_raw` and `pending_anchor`.
 - `CoordinatorState.pending_anchor` stores `Option<(window_id, RECT)>` for the most recently spawned window while it is still starting up. On `WM_APP_WINDOW_EXITED`, it is cleared if the exited window was the pending anchor.
 
 The sequence diagram below walks through an asynchronous rapid launch burst (Window 2 spawns before Window 1 finishes `ShowWindow`):

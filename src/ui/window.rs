@@ -3,10 +3,11 @@
 use crate::core::theme;
 use crate::ui::dpi::{BASE_DPI, window_dpi};
 use std::cell::Cell;
-use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, RECT, TRUE, WPARAM};
+use windows::Win32::Foundation::{FALSE, HINSTANCE, HWND, LPARAM, LRESULT, RECT, TRUE, WPARAM};
+use windows::Win32::Graphics::Dwm::{DWMWA_CLOAK, DwmFlush, DwmSetWindowAttribute};
 use windows::Win32::Graphics::Gdi::{
     COLOR_BTNFACE, FillRect, HBRUSH, HDC, RDW_ALLCHILDREN, RDW_ERASE, RDW_FRAME, RDW_INVALIDATE,
-    RDW_UPDATENOW, RedrawWindow,
+    RDW_UPDATENOW, RedrawWindow, UpdateWindow,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::WindowsProgramming::MulDiv;
@@ -14,11 +15,11 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CREATESTRUCTW, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, CreateWindowExW, DefWindowProcW,
     DestroyWindow, DispatchMessageW, EnumChildWindows, GCLP_HBRBACKGROUND, GWLP_USERDATA,
     GetClientRect, GetMessageW, GetWindowLongPtrW, HCURSOR, HICON, IsWindow, MINMAXINFO, MSG,
-    PostQuitMessage, RegisterClassExW, SendMessageW, SetClassLongPtrW, SetWindowLongPtrW,
-    TranslateMessage, WA_INACTIVE, WM_ACTIVATE, WM_APP, WM_CLOSE, WM_CREATE, WM_DESTROY,
-    WM_ERASEBKGND, WM_GETMINMAXINFO, WM_NCDESTROY, WM_SETTINGCHANGE, WM_SIZE, WM_SYSCOLORCHANGE,
-    WM_THEMECHANGED, WM_TIMER, WNDCLASSEXW, WS_CLIPCHILDREN, WS_EX_APPWINDOW, WS_EX_WINDOWEDGE,
-    WS_OVERLAPPEDWINDOW,
+    PostQuitMessage, RegisterClassExW, SHOW_WINDOW_CMD, SendMessageW, SetClassLongPtrW,
+    SetForegroundWindow, SetWindowLongPtrW, ShowWindow, TranslateMessage, WA_INACTIVE, WM_ACTIVATE,
+    WM_APP, WM_CLOSE, WM_CREATE, WM_DESTROY, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_NCDESTROY,
+    WM_SETTINGCHANGE, WM_SIZE, WM_SYSCOLORCHANGE, WM_THEMECHANGED, WM_TIMER, WNDCLASSEXW,
+    WS_CLIPCHILDREN, WS_EX_APPWINDOW, WS_EX_WINDOWEDGE, WS_OVERLAPPEDWINDOW,
 };
 use windows::core::{BOOL, PCWSTR, Result, w};
 
@@ -393,5 +394,81 @@ fn refresh_window_theme(hwnd: HWND, setting_lparam: LPARAM) {
             None,
             RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_UPDATENOW | RDW_FRAME,
         );
+    }
+}
+
+/// Reveals the window using DWM Cloaking to achieve zero-flicker cold startup.
+///
+/// # Why this exists (Prevent Startup White Flash)
+/// In short: **Tell DWM to hold off painting the blank intermediate frames until
+/// `UpdateWindow` has fully finished rendering the UI.**
+///
+/// Under classical Win32, `ShowWindow` immediately exposes the unpainted window surface
+/// to DWM composition before our heavy Shell components (`IExplorerBrowser` and
+/// `IFileOpenDialog`) finish their first paint, causing a brief white flash.
+///
+/// Cloaking the window keeps DWM from drawing it during this layout/paint window,
+/// ensuring the complete dark UI is presented in one clean shot.
+///
+/// # Execution Pipeline
+///
+/// ```text
+///  Win32 Window Manager          DWM Compositor            Display / Screen
+///        (CPU)                        (GPU)                     (User Eye)
+///          │                            │                            │
+///   [1] DWMWA_CLOAK = TRUE              │                            │
+///   ───────────────────────────────► ┌──────┐                        │
+///                                    │CLOAK │                        │
+///                                    │ACTIVE│                        │
+///   [2] ShowWindow(SW_SHOW...)       └──────┘                        │
+///   ──► Window logically visible        │                            │
+///       (Geometry & HWND active)        │     (DWM drops window      │
+///          │                            │      from composition)     │
+///          ▼                            │             │              │
+///   [3] UpdateWindow()                  │             ▼              │
+///   ──► Synchronous WM_PAINT            │        [ INVISIBLE ] ──────►  Nothing changes!
+///       Children layout & render dark   │      (No white flash)         (Screen stays clean)
+///       surfaces into backbuffer        │                            │
+///          │                            │                            │
+///          ▼                            ▼                            │
+///   [4] DwmFlush() ───────────────► Wait for VSync /                 │
+///                                   GPU drain &                      │
+///                                   commit backbuffer                │
+///                                       │                            │
+///   [5] DWMWA_CLOAK = FALSE             ▼                            │
+///   ───────────────────────────────► ┌──────┐                        │
+///                                    │CLOAK │                        │
+///                                    │OFF!  │                        │
+///                                    └──────┘                        ▼
+///                                       │                      [ PERFECT FRAME ]
+///                                       └────────────────────► Fully painted dark UI
+///                                                              appears instantaneously!
+/// ```
+pub(crate) fn reveal_window(hwnd: HWND, show_cmd: SHOW_WINDOW_CMD, bring_to_front: bool) {
+    unsafe {
+        let cloaked = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_CLOAK,
+            std::ptr::from_ref(&TRUE).cast(),
+            size_of::<BOOL>() as u32,
+        )
+        .is_ok();
+
+        let _ = ShowWindow(hwnd, show_cmd);
+        let _ = UpdateWindow(hwnd);
+
+        if cloaked {
+            let _ = DwmFlush();
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_CLOAK,
+                std::ptr::from_ref(&FALSE).cast(),
+                size_of::<BOOL>() as u32,
+            );
+        }
+
+        if bring_to_front {
+            let _ = SetForegroundWindow(hwnd);
+        }
     }
 }

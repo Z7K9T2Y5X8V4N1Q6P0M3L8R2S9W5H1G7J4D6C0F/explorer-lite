@@ -3,7 +3,7 @@
 `explorer-lite` runs as a **single-process, multi-window** application:
 
 - A **Coordinator Main Thread** holds the process-wide single-instance mutex (`Local\ExplorerLite.SingleInstance`) and manual-reset ready event (`Local\ExplorerLite.IpcReady`), installs process-wide Detour hooks once (`HookGuard::install()`), and owns a hidden `HWND_MESSAGE` IPC window (`ExplorerLiteIpcWClass`).
-- Each top-level window runs on its own dedicated **Window UI Thread** (`"explorer-lite-window-{id}"`) with its own `HookGuard::install_thread_msg_preprocess_hook()`, `OleGuard`, [`MainWindow`](../src/ui/window.rs), and [`AppController`](../src/main.rs).
+- Each top-level window runs on its own dedicated **Window UI Thread** (`"explorer-lite-window-{id}"`) with its own `HookGuard::install_thread_msg_preprocess_hook()`, `OleGuard`, [`MainWindow`](../src/ui/window.rs), and [`AppController`](../src/app/controller.rs).
 - Each window embeds an `IFileOpenDialog` ([`AddressBar`](../src/shell/dialog.rs)) running on a dedicated background **STA Thread** (`"address-bar-sta"`), because `IFileOpenDialog::Show()` blocks its thread inside a modal loop that would otherwise freeze [`ShellBrowser`](../src/shell/browser.rs) keyboard accelerators (`Ctrl+C`, `Delete`, `F2`, etc.).
 
 ---
