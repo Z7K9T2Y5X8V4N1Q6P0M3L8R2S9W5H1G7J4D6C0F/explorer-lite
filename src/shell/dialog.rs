@@ -8,9 +8,10 @@ use std::sync::atomic::{AtomicI32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::JoinHandle;
 use windows::Win32::Foundation::{
-    CloseHandle, E_FAIL, HANDLE, HWND, LPARAM, LRESULT, RECT, S_FALSE, WAIT_EVENT, WAIT_FAILED,
-    WAIT_OBJECT_0, WPARAM,
+    CloseHandle, E_FAIL, FALSE, HANDLE, HWND, LPARAM, LRESULT, RECT, S_FALSE, TRUE, WAIT_EVENT,
+    WAIT_FAILED, WAIT_OBJECT_0, WPARAM,
 };
+use windows::Win32::Graphics::Dwm::{DWMWA_CLOAK, DwmSetWindowAttribute};
 use windows::Win32::Graphics::Gdi::{
     CreateRectRgn, DeleteObject, GetWindowRgnBox, NULLREGION, RDW_ALLCHILDREN, RDW_ERASE,
     RDW_INVALIDATE, RedrawWindow, SetWindowRgn,
@@ -33,15 +34,15 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetClassNameW, GetClientRect, GetParent, GetWindow, GetWindowLongW, GetWindowRect, HWND_BOTTOM,
     HWND_TOP, IDC_ARROW, IDCANCEL, IDOK, IsWindowVisible, LoadCursorW, MSG, MoveWindow,
     MsgWaitForMultipleObjects, PM_REMOVE, PeekMessageW, PostMessageW, PostQuitMessage, QS_ALLINPUT,
-    STYLESTRUCT, SW_HIDE, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
-    SWP_SHOWWINDOW, SendMessageW, SetCursor, SetParent, SetWindowLongW, SetWindowPos, ShowWindow,
-    TranslateMessage, WINDOWPOS, WM_APP, WM_COMMAND, WM_ENABLE, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
-    WM_NCDESTROY, WM_NOTIFY, WM_QUIT, WM_SETCURSOR, WM_SHOWWINDOW, WM_SIZE, WM_STYLECHANGING,
-    WM_WINDOWPOSCHANGED, WM_WINDOWPOSCHANGING, WS_CAPTION, WS_CHILD, WS_CLIPSIBLINGS,
-    WS_EX_CLIENTEDGE, WS_EX_DLGMODALFRAME, WS_EX_WINDOWEDGE, WS_MAXIMIZEBOX, WS_MINIMIZEBOX,
-    WS_POPUP, WS_SYSMENU, WS_THICKFRAME, WS_VISIBLE,
+    STYLESTRUCT, SW_HIDE, SW_SHOWNOACTIVATE, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE,
+    SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SendMessageW, SetCursor, SetParent, SetWindowLongW,
+    SetWindowPos, ShowWindow, TranslateMessage, WINDOWPOS, WM_APP, WM_COMMAND, WM_ENABLE,
+    WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_NCDESTROY, WM_NOTIFY, WM_QUIT, WM_SETCURSOR,
+    WM_SHOWWINDOW, WM_SIZE, WM_STYLECHANGING, WM_WINDOWPOSCHANGED, WM_WINDOWPOSCHANGING,
+    WS_CAPTION, WS_CHILD, WS_CLIPSIBLINGS, WS_EX_CLIENTEDGE, WS_EX_DLGMODALFRAME, WS_EX_WINDOWEDGE,
+    WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU, WS_THICKFRAME, WS_VISIBLE,
 };
-use windows::core::{AgileReference, Interface, Ref, Result, implement};
+use windows::core::{AgileReference, BOOL, Interface, Ref, Result, implement};
 
 const SUBCLASS_ID: usize = 1;
 const FROZEN_CHILD_SUBCLASS_ID: usize = 2;
@@ -787,69 +788,7 @@ impl IFileDialogEvents_Impl for DialogEvents_Impl {
         {
             first_attach = true;
             self.dlg_hwnd.store(dlg_hwnd.0 as usize, Ordering::Release);
-
-            let host_hwnd = HWND(self.host_hwnd as *mut _);
-            let style = unsafe { GetWindowLongW(dlg_hwnd, GWL_STYLE) } as u32;
-            let new_style = (style
-                & !(WS_POPUP.0
-                    | WS_CAPTION.0
-                    | WS_THICKFRAME.0
-                    | WS_MINIMIZEBOX.0
-                    | WS_MAXIMIZEBOX.0
-                    | WS_SYSMENU.0))
-                | WS_CHILD.0
-                | WS_VISIBLE.0
-                | WS_CLIPSIBLINGS.0;
-            unsafe { SetWindowLongW(dlg_hwnd, GWL_STYLE, new_style as i32) };
-
-            let ex_style = unsafe { GetWindowLongW(dlg_hwnd, GWL_EXSTYLE) } as u32;
-            let new_ex_style =
-                ex_style & !(WS_EX_DLGMODALFRAME.0 | WS_EX_WINDOWEDGE.0 | WS_EX_CLIENTEDGE.0);
-            unsafe { SetWindowLongW(dlg_hwnd, GWL_EXSTYLE, new_ex_style as i32) };
-
-            // Unlike MainWindow, there's no parent struct to tie this to!
-            // So we're forced to use Box::into_raw to strip away Rust's auto-cleanup,
-            // hand the raw pointer over to Windows, and clean it up ourselves in WM_NCDESTROY.
-            let state = Box::into_raw(Box::new(SubclassState {
-                host_hwnd,
-                dialog: dialog.clone(),
-                ignore_next_folder_echo: self.ignore_next_folder_echo.clone(),
-                pending_folder: self.pending_folder.clone(),
-                rebar_hwnd: self.rebar_hwnd.clone(),
-                top_hwnd: HWND::default(),
-                address_band_subclassed: false,
-                rebar_subclassed: false,
-                last_rgn_height: -1,
-            }));
-            if !unsafe {
-                SetWindowSubclass(
-                    dlg_hwnd,
-                    Some(dlg_subclass_proc),
-                    SUBCLASS_ID,
-                    state as usize,
-                )
-                .as_bool()
-            } {
-                // Reclaim state if subclass registration failed.
-                unsafe { drop(Box::from_raw(state)) };
-            }
-            if let Err(err) = unsafe { SetParent(dlg_hwnd, Some(host_hwnd)) } {
-                log::error!("IFileDialog::SetParent failed: {err:?}");
-            }
-            // Flush any `set_folder()` call that happened before `dlg_hwnd` existed
-            // (e.g., `ShellBrowser` navigated right after `AddressBar::new()` returned while
-            // the STA thread was still starting up, so `PostMessageW` was skipped).
-            if self
-                .pending_folder
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .is_some()
-            {
-                let _ = unsafe {
-                    PostMessageW(Some(dlg_hwnd), WM_APP_SET_FOLDER, WPARAM(0), LPARAM(0))
-                };
-            }
-            let _ = unsafe { PostMessageW(Some(host_hwnd), WM_APP_LAYOUT, WPARAM(0), LPARAM(0)) };
+            attach_dialog_to_host(self, dialog, dlg_hwnd);
         }
 
         if !first_attach && let Ok(folder) = unsafe { dialog.GetFolder() } {
@@ -917,6 +856,100 @@ impl IFileDialogEvents_Impl for DialogEvents_Impl {
     ) -> Result<FDE_OVERWRITE_RESPONSE> {
         Ok(FDEOR_DEFAULT)
     }
+}
+
+/// Converts the top-level `IFileOpenDialog` window into a child of `events.host_hwnd`.
+fn attach_dialog_to_host(events: &DialogEvents_Impl, dialog: &IFileDialog, dlg_hwnd: HWND) {
+    let host_hwnd = HWND(events.host_hwnd as *mut _);
+    // Cloak the top-level dialog before changing styles/reparenting so DWM never
+    // composites an intermediate frame at (0, 0) while it is still unparented.
+    let cloaked = unsafe {
+        DwmSetWindowAttribute(
+            dlg_hwnd,
+            DWMWA_CLOAK,
+            std::ptr::from_ref(&TRUE).cast(),
+            size_of::<BOOL>() as u32,
+        )
+    }
+    .is_ok();
+
+    let style = unsafe { GetWindowLongW(dlg_hwnd, GWL_STYLE) } as u32;
+    let new_style = (style
+        & !(WS_POPUP.0
+            | WS_CAPTION.0
+            | WS_THICKFRAME.0
+            | WS_MINIMIZEBOX.0
+            | WS_MAXIMIZEBOX.0
+            | WS_SYSMENU.0
+            | WS_VISIBLE.0))
+        | WS_CHILD.0
+        | WS_CLIPSIBLINGS.0;
+    unsafe { SetWindowLongW(dlg_hwnd, GWL_STYLE, new_style as i32) };
+
+    let ex_style = unsafe { GetWindowLongW(dlg_hwnd, GWL_EXSTYLE) } as u32;
+    let new_ex_style =
+        ex_style & !(WS_EX_DLGMODALFRAME.0 | WS_EX_WINDOWEDGE.0 | WS_EX_CLIENTEDGE.0);
+    unsafe { SetWindowLongW(dlg_hwnd, GWL_EXSTYLE, new_ex_style as i32) };
+
+    // Unlike MainWindow, there's no parent struct to tie this to!
+    // So we're forced to use Box::into_raw to strip away Rust's auto-cleanup,
+    // hand the raw pointer over to Windows, and clean it up ourselves in WM_NCDESTROY.
+    let state = Box::into_raw(Box::new(SubclassState {
+        host_hwnd,
+        dialog: dialog.clone(),
+        ignore_next_folder_echo: events.ignore_next_folder_echo.clone(),
+        pending_folder: events.pending_folder.clone(),
+        rebar_hwnd: events.rebar_hwnd.clone(),
+        top_hwnd: HWND::default(),
+        address_band_subclassed: false,
+        rebar_subclassed: false,
+        last_rgn_height: -1,
+    }));
+    if !unsafe {
+        SetWindowSubclass(
+            dlg_hwnd,
+            Some(dlg_subclass_proc),
+            SUBCLASS_ID,
+            state as usize,
+        )
+        .as_bool()
+    } {
+        // Reclaim state if subclass registration failed.
+        unsafe { drop(Box::from_raw(state)) };
+    }
+    if let Err(err) = unsafe { SetParent(dlg_hwnd, Some(host_hwnd)) } {
+        log::error!("IFileDialog::SetParent failed: {err:?}");
+    } else {
+        // Reveal only after reparenting into the still-hidden host window so the
+        // dialog never flashes as a borderless top-level window at (0, 0).
+        // Use SW_SHOWNOACTIVATE instead of SW_SHOW so it doesn't steal focus
+        // before the main window is actually revealed.
+        unsafe {
+            let _ = ShowWindow(dlg_hwnd, SW_SHOWNOACTIVATE);
+        }
+    }
+    if cloaked {
+        let _ = unsafe {
+            DwmSetWindowAttribute(
+                dlg_hwnd,
+                DWMWA_CLOAK,
+                std::ptr::from_ref(&FALSE).cast(),
+                size_of::<BOOL>() as u32,
+            )
+        };
+    }
+    // Flush any `set_folder()` call that happened before `dlg_hwnd` existed
+    // (e.g., `ShellBrowser` navigated right after `AddressBar::new()` returned while
+    // the STA thread was still starting up, so `PostMessageW` was skipped).
+    if events
+        .pending_folder
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .is_some()
+    {
+        let _ = unsafe { PostMessageW(Some(dlg_hwnd), WM_APP_SET_FOLDER, WPARAM(0), LPARAM(0)) };
+    }
+    let _ = unsafe { PostMessageW(Some(host_hwnd), WM_APP_LAYOUT, WPARAM(0), LPARAM(0)) };
 }
 
 /// Blocks `ExplorerFrame`'s custom drag-resize handler between the address bar and search box.
