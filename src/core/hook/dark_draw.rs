@@ -4,22 +4,23 @@ use crate::core::hook::install_detour;
 use crate::core::theme;
 use retour::RawDetour;
 use std::sync::OnceLock;
-use windows::Win32::Foundation::{FALSE, HWND, LPARAM, LRESULT, RECT, TRUE, WPARAM};
+use windows::Win32::Foundation::{COLORREF, FALSE, HWND, LPARAM, LRESULT, RECT, TRUE, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     BDR_RAISEDINNER, BDR_RAISEDOUTER, BDR_SUNKENINNER, BDR_SUNKENOUTER, BF_ADJUST, BF_BOTTOM,
     BF_DIAGONAL, BF_FLAT, BF_LEFT, BF_MIDDLE, BF_MONO, BF_RECT, BF_RIGHT, BF_SOFT, BF_TOP,
     BS_PATTERN, COLOR_3DDKSHADOW, COLOR_3DLIGHT, COLOR_BTNFACE, COLOR_BTNHIGHLIGHT,
-    COLOR_BTNSHADOW, COLOR_BTNTEXT, COLOR_GRAYTEXT, COLOR_SCROLLBAR, COLOR_WINDOWFRAME, DFC_BUTTON,
-    DFC_SCROLL, DFC_TYPE, DFCS_ADJUSTRECT, DFCS_BUTTONPUSH, DFCS_CHECKED, DFCS_FLAT, DFCS_HOT,
-    DFCS_INACTIVE, DFCS_MONO, DFCS_PUSHED, DFCS_SCROLLCOMBOBOX, DFCS_SCROLLDOWN, DFCS_SCROLLLEFT,
-    DFCS_SCROLLRIGHT, DFCS_SCROLLSIZEGRIP, DFCS_SCROLLSIZEGRIPRIGHT, DFCS_SCROLLUP, DFCS_STATE,
-    DRAW_EDGE_FLAGS, DRAWEDGE_FLAGS, ERROR, FillRect, GDI_REGION_TYPE, GetClipBox, GetObjectW,
-    GetWindowDC, HBRUSH, HDC, LOGBRUSH, PATINVERT, PatBlt, ReleaseDC, SelectObject, WindowFromDC,
+    COLOR_BTNSHADOW, COLOR_BTNTEXT, COLOR_GRAYTEXT, COLOR_SCROLLBAR, COLOR_WINDOW,
+    COLOR_WINDOWFRAME, COLOR_WINDOWTEXT, DFC_BUTTON, DFC_SCROLL, DFC_TYPE, DFCS_ADJUSTRECT,
+    DFCS_BUTTONPUSH, DFCS_CHECKED, DFCS_FLAT, DFCS_HOT, DFCS_INACTIVE, DFCS_MONO, DFCS_PUSHED,
+    DFCS_SCROLLCOMBOBOX, DFCS_SCROLLDOWN, DFCS_SCROLLLEFT, DFCS_SCROLLRIGHT, DFCS_SCROLLSIZEGRIP,
+    DFCS_SCROLLSIZEGRIPRIGHT, DFCS_SCROLLUP, DFCS_STATE, DRAW_EDGE_FLAGS, DRAWEDGE_FLAGS, ERROR,
+    FillRect, GDI_REGION_TYPE, GetClipBox, GetObjectW, GetWindowDC, HBRUSH, HDC, LOGBRUSH,
+    PATINVERT, PatBlt, ReleaseDC, SelectObject, SetBkColor, SetTextColor, WindowFromDC,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     GA_ROOT, GCLP_HBRBACKGROUND, GWL_EXSTYLE, GWL_STYLE, GetAncestor, GetClassLongPtrW,
-    GetClassNameW, GetClientRect, GetWindowLongW, GetWindowRect, WM_ERASEBKGND, WM_NCPAINT,
-    WS_BORDER, WS_CAPTION, WS_EX_CLIENTEDGE, WS_EX_DLGMODALFRAME, WS_EX_STATICEDGE,
+    GetClassNameW, GetClientRect, GetWindowLongW, GetWindowRect, WM_CTLCOLOREDIT, WM_ERASEBKGND,
+    WM_NCPAINT, WS_BORDER, WS_CAPTION, WS_EX_CLIENTEDGE, WS_EX_DLGMODALFRAME, WS_EX_STATICEDGE,
     WS_EX_WINDOWEDGE, WS_HSCROLL, WS_THICKFRAME, WS_VSCROLL,
 };
 use windows::core::{BOOL, Result, s, w};
@@ -946,15 +947,21 @@ fn paint_dark_static_edge(hwnd: HWND) -> Option<LRESULT> {
     Some(LRESULT(0))
 }
 
-/// Intercepts user32!DefWindowProcW during dark mode so `WM_ERASEBKGND` on system/shell child
-/// windows does not fall back to win32k's light-mode hbrBackground brushes, and `WM_NCPAINT` on
-/// `msctls_progress32` address bars does not fall back to win32k's light `WS_EX_STATICEDGE` frame.
+/// Intercepts `user32!DefWindowProcW` to override light-mode `gpsi` defaults during dark mode.
 unsafe extern "system" fn hooked_def_window_proc_w(
     hwnd: HWND,
     msg: u32,
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    // 1. Background erase:
+    // By default, `win32k` unpacks biased `hbrBackground` indices (`1..=31`) from its kernel
+    // light-mode `gpsi` brush table (bypassing our `GetSysColorBrush` hook). Fill the dirty
+    // region with the matching dark brush instead, and skip standalone `#32770` dialogs:
+    // - e.g. "Save search" (`IFileDialog`), `MessageBox` / confirmation / error prompts on our
+    //   UI thread, and Shell Properties / copy-progress dialogs (usually on Shell threads).
+    // - Our embedded `AddressBar` is also `#32770` internally, but its `GA_ROOT` is
+    //   `ExplorerLiteWClass`, so it is NOT skipped.
     if msg == WM_ERASEBKGND
         && theme::is_dark_mode_for_current_thread()
         && !is_excluded_dialog_window(hwnd)
@@ -964,6 +971,31 @@ unsafe extern "system" fn hooked_def_window_proc_w(
         return result;
     }
 
+    // 2. Edit control colors:
+    // `win32k`'s default `WM_CTLCOLOREDIT` handler uses its light-mode `gpsi` colors, leaving
+    // white edit boxes inside our UI threads. Both parts are required:
+    // - `SetBkColor` / `SetTextColor` style the background behind each character cell and text.
+    // - The returned `HBRUSH` fills the rest of the edit box (empty space and padding).
+    if msg == WM_CTLCOLOREDIT
+        && theme::is_dark_mode_for_current_thread()
+        && let Some(brush) = theme::dark_sys_color_brush(COLOR_WINDOW.0)
+    {
+        let hdc = HDC(wparam.0 as *mut _);
+        if !hdc.is_invalid() {
+            if let Some(bg) = theme::dark_sys_color(COLOR_WINDOW.0) {
+                unsafe { SetBkColor(hdc, COLORREF(bg)) };
+            }
+            if let Some(fg) = theme::dark_sys_color(COLOR_WINDOWTEXT.0) {
+                unsafe { SetTextColor(hdc, COLORREF(fg)) };
+            }
+        }
+        return LRESULT(brush.0 as isize);
+    }
+
+    // 3. Address bar outer border:
+    // `win32k` paints `WS_EX_STATICEDGE` in `DefWindowProcW(WM_NCPAINT)` with hardcoded light
+    // `gpsi` brushes (`#A0A0A0` / `#FFFFFF`). Repaint the 1px sunken frame ourselves so
+    // `msctls_progress32` address bars stay dark (without excluding `#32770` dialogs like "Save search").
     if msg == WM_NCPAINT
         && theme::is_dark_mode_for_current_thread()
         && let Some(result) = paint_dark_static_edge(hwnd)
