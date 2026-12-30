@@ -595,6 +595,7 @@ impl SubclassState {
             self.top_hwnd = top;
         }
 
+        // Intercept Refresh button clicks (0x0066) and forward `WM_APP_REFRESH` to `host_hwnd`.
         if !self.address_band_subclassed
             && let Some(addr_band) = find_child_by_class(rebar, "Address Band Root")
             && unsafe {
@@ -610,6 +611,7 @@ impl SubclassState {
             self.address_band_subclassed = true;
         }
 
+        // Block drag-resizing on the bare `ReBarWindow32` surface and keep the standard arrow cursor.
         if !self.rebar_subclassed
             && unsafe {
                 SetWindowSubclass(rebar, Some(rebar_subclass_proc), REBAR_SUBCLASS_ID, 0).as_bool()

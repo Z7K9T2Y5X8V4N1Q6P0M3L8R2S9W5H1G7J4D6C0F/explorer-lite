@@ -126,7 +126,7 @@ dependencies = [
 
 [[package]]
 name = "explorer-lite"
-version = "0.2.22"
+version = "0.2.23"
 dependencies = [
  "bitflags 2.13.2",
  "embed-manifest",

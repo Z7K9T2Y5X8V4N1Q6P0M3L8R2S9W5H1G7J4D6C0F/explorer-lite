@@ -14,11 +14,13 @@ use windows::Win32::Graphics::Gdi::{
     DFCS_INACTIVE, DFCS_MONO, DFCS_PUSHED, DFCS_SCROLLCOMBOBOX, DFCS_SCROLLDOWN, DFCS_SCROLLLEFT,
     DFCS_SCROLLRIGHT, DFCS_SCROLLSIZEGRIP, DFCS_SCROLLSIZEGRIPRIGHT, DFCS_SCROLLUP, DFCS_STATE,
     DRAW_EDGE_FLAGS, DRAWEDGE_FLAGS, ERROR, FillRect, GDI_REGION_TYPE, GetClipBox, GetObjectW,
-    HBRUSH, HDC, LOGBRUSH, PATINVERT, PatBlt, SelectObject, WindowFromDC,
+    GetWindowDC, HBRUSH, HDC, LOGBRUSH, PATINVERT, PatBlt, ReleaseDC, SelectObject, WindowFromDC,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    GA_ROOT, GCLP_HBRBACKGROUND, GetAncestor, GetClassLongPtrW, GetClassNameW, GetClientRect,
-    WM_ERASEBKGND,
+    GA_ROOT, GCLP_HBRBACKGROUND, GWL_EXSTYLE, GWL_STYLE, GetAncestor, GetClassLongPtrW,
+    GetClassNameW, GetClientRect, GetWindowLongW, GetWindowRect, WM_ERASEBKGND, WM_NCPAINT,
+    WS_BORDER, WS_CAPTION, WS_EX_CLIENTEDGE, WS_EX_DLGMODALFRAME, WS_EX_STATICEDGE,
+    WS_EX_WINDOWEDGE, WS_HSCROLL, WS_THICKFRAME, WS_VSCROLL,
 };
 use windows::core::{BOOL, Result, s, w};
 
@@ -873,8 +875,80 @@ fn erase_dark_background(hwnd: HWND, hdc: HDC) -> Option<LRESULT> {
     Some(LRESULT(1))
 }
 
+struct WindowDcGuard {
+    hwnd: HWND,
+    hdc: HDC,
+}
+
+impl WindowDcGuard {
+    fn acquire(hwnd: HWND) -> Option<Self> {
+        let hdc = unsafe { GetWindowDC(Some(hwnd)) };
+        (!hdc.is_invalid()).then_some(Self { hwnd, hdc })
+    }
+}
+
+impl Drop for WindowDcGuard {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = ReleaseDC(Some(self.hwnd), self.hdc);
+        }
+    }
+}
+
+/// Paints the non-client `WS_EX_STATICEDGE` frame of `msctls_progress32` address bars in dark mode.
+///
+/// Win32's `win32k` paints `WS_EX_STATICEDGE` during `DefWindowProcW(WM_NCPAINT)` with kernel
+/// light-mode `gpsi` brushes (`#A0A0A0` top/left, `#FFFFFF` bottom/right), bypassing user-mode
+/// `GetSysColor` / `DrawEdge` hooks. Handling it here covers both the embedded main address bar
+/// and Shell file dialogs spawned on whitelisted threads (e.g., "Save search").
+fn paint_dark_static_edge(hwnd: HWND) -> Option<LRESULT> {
+    // Defensive guard: returning `Some(LRESULT(0))` skips `DefWindowProcW(WM_NCPAINT)` completely.
+    // Explorer's normal address bar `msctls_progress32` never carries `WS_CAPTION` (title bar),
+    // `WS_THICKFRAME` (resize border), `WS_HSCROLL`/`WS_VSCROLL` (scrollbars), or `WS_EX_DLGMODALFRAME`,
+    // so these checks simply bail out if an unexpected control ever combines them with `WS_EX_STATICEDGE`.
+    const OTHER_NC_STYLE: u32 =
+        WS_BORDER.0 | WS_CAPTION.0 | WS_THICKFRAME.0 | WS_HSCROLL.0 | WS_VSCROLL.0;
+    const OTHER_NC_EX_STYLE: u32 = WS_EX_CLIENTEDGE.0 | WS_EX_DLGMODALFRAME.0 | WS_EX_WINDOWEDGE.0;
+
+    let ex_style = unsafe { GetWindowLongW(hwnd, GWL_EXSTYLE) } as u32;
+    let style = unsafe { GetWindowLongW(hwnd, GWL_STYLE) } as u32;
+
+    if (ex_style & WS_EX_STATICEDGE.0) == 0
+        || (ex_style & OTHER_NC_EX_STYLE) != 0
+        || (style & OTHER_NC_STYLE) != 0
+    {
+        return None;
+    }
+
+    let mut cls = [0u16; 32];
+    let len = unsafe { GetClassNameW(hwnd, &mut cls) } as usize;
+    let progress_cls = w!("msctls_progress32");
+    if len == 0 || &cls[..len] != unsafe { progress_cls.as_wide() } {
+        return None;
+    }
+
+    let mut rect = RECT::default();
+    if unsafe { GetWindowRect(hwnd, &raw mut rect) }.is_err() {
+        return None;
+    }
+
+    let dc = WindowDcGuard::acquire(hwnd)?;
+    let mut border_rect = RECT {
+        left: 0,
+        top: 0,
+        right: rect.right - rect.left,
+        bottom: rect.bottom - rect.top,
+    };
+    // Call `draw_dark_edge` directly instead of `DrawEdge` so `hooked_draw_edge`'s
+    // `is_excluded_dialog_dc` check does not revert `#32770` file dialog address bars to light edges.
+    draw_dark_edge(dc.hdc, &mut border_rect, BDR_SUNKENOUTER, BF_RECT);
+
+    Some(LRESULT(0))
+}
+
 /// Intercepts user32!DefWindowProcW during dark mode so `WM_ERASEBKGND` on system/shell child
-/// windows does not fall back to win32k's light-mode hbrBackground brushes.
+/// windows does not fall back to win32k's light-mode hbrBackground brushes, and `WM_NCPAINT` on
+/// `msctls_progress32` address bars does not fall back to win32k's light `WS_EX_STATICEDGE` frame.
 unsafe extern "system" fn hooked_def_window_proc_w(
     hwnd: HWND,
     msg: u32,
@@ -886,6 +960,13 @@ unsafe extern "system" fn hooked_def_window_proc_w(
         && !is_excluded_dialog_window(hwnd)
         && wparam.0 != 0
         && let Some(result) = erase_dark_background(hwnd, HDC(wparam.0 as *mut _))
+    {
+        return result;
+    }
+
+    if msg == WM_NCPAINT
+        && theme::is_dark_mode_for_current_thread()
+        && let Some(result) = paint_dark_static_edge(hwnd)
     {
         return result;
     }
