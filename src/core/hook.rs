@@ -19,10 +19,10 @@ use windows::Win32::System::LibraryLoader::{
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::Controls::{DRAWITEMSTRUCT, ODT_MENU};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CWPSTRUCT, CallNextHookEx, HHOOK, SetWindowsHookExW, UnhookWindowsHookEx, WH_CALLWNDPROC,
-    WM_CREATE, WM_DRAWITEM,
+    CWPSTRUCT, CallNextHookEx, GetClassNameW, HHOOK, SetWindowsHookExW, UnhookWindowsHookEx,
+    WH_CALLWNDPROC, WM_CREATE, WM_DRAWITEM,
 };
-use windows::core::{BOOL, Error, PCSTR, PCWSTR, Result};
+use windows::core::{BOOL, Error, PCSTR, PCWSTR, Result, w};
 
 /// RAII guard that installs process-wide Detour hooks and thread-level DWM hooks.
 #[derive(Debug, Default)]
@@ -145,6 +145,9 @@ fn install_detour(
     Ok(())
 }
 
+/// Thread-local `WH_CALLWNDPROC` hook that runs before each synchronous message reaches any
+/// window on this thread (including dynamically created system popups).
+/// Used to disable DWM transitions, subclass dropdown popups at `WM_CREATE`, and seed dark menu colors.
 unsafe extern "system" fn wnd_msg_preprocess_hook(
     hook_code: i32,
     wparam: WPARAM,
@@ -162,6 +165,20 @@ unsafe extern "system" fn wnd_msg_preprocess_hook(
                     size_of::<BOOL>() as u32,
                 )
             };
+
+            // Dynamically created dropdown popups paint their light border with kernel `gpsi`
+            // brushes (bypassing `GetSysColor`/`DrawEdge` hooks). Subclass them at `WM_CREATE`
+            // so `combo_lbox_proc` overrides the border before their very first paint.
+            let mut cls = [0u16; 32];
+            let len = unsafe { GetClassNameW(cwp.hwnd, &mut cls) } as usize;
+            let combo_lbox_cls = w!("ComboLBox");
+            let auto_suggest_cls = w!("Auto-Suggest Dropdown");
+            if len > 0
+                && (&cls[..len] == unsafe { combo_lbox_cls.as_wide() }
+                    || &cls[..len] == unsafe { auto_suggest_cls.as_wide() })
+            {
+                dark_draw::subclass_combo_lbox(cwp.hwnd);
+            }
         } else if cwp.message == WM_DRAWITEM
             && theme::is_dark_mode()
             && let Some(dis) = unsafe { (cwp.lParam.0 as *const DRAWITEMSTRUCT).as_ref() }

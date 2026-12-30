@@ -17,11 +17,13 @@ use windows::Win32::Graphics::Gdi::{
     FillRect, GDI_REGION_TYPE, GetClipBox, GetObjectW, GetWindowDC, HBRUSH, HDC, LOGBRUSH,
     PATINVERT, PatBlt, ReleaseDC, SelectObject, SetBkColor, SetTextColor, WindowFromDC,
 };
+use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::{
     GA_ROOT, GCLP_HBRBACKGROUND, GWL_EXSTYLE, GWL_STYLE, GetAncestor, GetClassLongPtrW,
-    GetClassNameW, GetClientRect, GetWindowLongW, GetWindowRect, WM_CTLCOLOREDIT, WM_ERASEBKGND,
-    WM_NCPAINT, WS_BORDER, WS_CAPTION, WS_EX_CLIENTEDGE, WS_EX_DLGMODALFRAME, WS_EX_STATICEDGE,
-    WS_EX_WINDOWEDGE, WS_HSCROLL, WS_THICKFRAME, WS_VSCROLL,
+    GetClassNameW, GetClientRect, GetWindowLongW, GetWindowRect, PRF_NONCLIENT, WM_CTLCOLOREDIT,
+    WM_ERASEBKGND, WM_NCDESTROY, WM_NCPAINT, WM_PAINT, WM_PRINT, WS_BORDER, WS_CAPTION,
+    WS_EX_CLIENTEDGE, WS_EX_DLGMODALFRAME, WS_EX_STATICEDGE, WS_EX_WINDOWEDGE, WS_HSCROLL,
+    WS_THICKFRAME, WS_VSCROLL,
 };
 use windows::core::{BOOL, Result, s, w};
 
@@ -893,6 +895,109 @@ impl Drop for WindowDcGuard {
         unsafe {
             let _ = ReleaseDC(Some(self.hwnd), self.hdc);
         }
+    }
+}
+
+/// Subclasses a `ComboLBox` / `Auto-Suggest Dropdown` popup to repaint its 1px `WS_BORDER`
+/// frame in dark mode.
+///
+/// Windows animates combo dropdowns via `WM_PRINT` (`PRF_NONCLIENT`) instead of `WM_NCPAINT`,
+/// and `win32k` paints the outer border with light-mode `gpsi` brushes in both paths.
+const COMBO_LBOX_SUBCLASS_ID: usize = 100;
+pub(super) fn subclass_combo_lbox(hwnd: HWND) {
+    unsafe {
+        let _ = SetWindowSubclass(hwnd, Some(combo_lbox_proc), COMBO_LBOX_SUBCLASS_ID, 0);
+    }
+}
+
+unsafe extern "system" fn combo_lbox_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+    uid_subclass: usize,
+    _dw_ref_data: usize,
+) -> LRESULT {
+    // # Why handle `WM_NCPAINT`, `WM_PAINT`, and `WM_PRINT`?
+    //
+    // Windows picks a different painting path depending on whether combo animation is enabled:
+    // ├── Animation OFF (e.g., "Slide open combo boxes" disabled, RDP, or best performance):
+    // │    Win32 sends `WM_NCPAINT` -> `WM_ERASEBKGND` -> `WM_PAINT`. Because `WS_BORDER` is only
+    // │    1px thick, `x = 1` and `x = width - 2` lie inside the client area, so `WM_PAINT` overwrites
+    // │    those inner 1px vertical lines back to white after `WM_NCPAINT` runs.
+    // └── Animation ON (Windows default):
+    //      `AnimateWindow` sends `WM_PRINT` (`PRF_NONCLIENT`) into an offscreen `HDC`, painting
+    //      client and border in one pass before returning.
+    //
+    // Repainting via `paint_dark_border` after `DefSubclassProc` on all three messages keeps
+    // both the outer 1px border and inner left/right lines dark regardless of animation settings.
+    if matches!(msg, WM_NCPAINT | WM_PAINT) && theme::is_dark_mode_for_current_thread() {
+        // Let the default handler paint items and any `WS_VSCROLL` scrollbar first, then overwrite
+        // the light border (and inner left/right 1px lines) via `paint_dark_border`.
+        let res = unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) };
+        if let Some(dc) = WindowDcGuard::acquire(hwnd) {
+            paint_dark_border(hwnd, dc.hdc);
+        }
+        return res;
+    }
+    if msg == WM_PRINT
+        && theme::is_dark_mode_for_current_thread()
+        && (lparam.0 & PRF_NONCLIENT as isize) != 0
+        && wparam.0 != 0
+    {
+        let res = unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) };
+        paint_dark_border(hwnd, HDC(wparam.0 as *mut _));
+        return res;
+    }
+
+    if msg == WM_NCDESTROY {
+        unsafe {
+            let _ = RemoveWindowSubclass(hwnd, Some(combo_lbox_proc), uid_subclass);
+        }
+    }
+
+    unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) }
+}
+
+fn paint_dark_border(hwnd: HWND, hdc: HDC) {
+    let mut rect = RECT::default();
+    if unsafe { GetWindowRect(hwnd, &raw mut rect) }.is_ok() {
+        let mut border_rect = RECT {
+            left: 0,
+            top: 0,
+            right: rect.right - rect.left,
+            bottom: rect.bottom - rect.top,
+        };
+        // # Why call `draw_dark_edge` twice?
+        //
+        // `ComboLBox` only has one real border (`WS_BORDER`), but also leaves a 1px white gap
+        // along `x = 1` and `x = w - 2` inside the client area (invisible in light mode, glaring
+        // on a dark background). We reuse `draw_dark_edge`'s built-in 1px-shrink behavior to
+        // cover both layers without manually computing `FillRect` coordinates:
+        // ├── Pass 1 (`BF_RECT`): paints the outer 1px `WS_BORDER` ring (`COLOR_WINDOWFRAME` =
+        // │    `#646464` in light mode) with `COLOR_BTNSHADOW` and shrinks `border_rect` by 1px.
+        // └── Pass 2 (`BF_LEFT | BF_RIGHT`): using the shrunken rect, paints only the inner
+        //      left/right 1px white lines (`x = 1`, `x = width - 2`) with `COLOR_BTNFACE` so top
+        //      and bottom rows are not clipped.
+        //
+        // Example for width `w = 100` (0-based pixel columns `0..=99`):
+        // ```text
+        // col:    0       1     2  ...  97    98      99
+        //        x=0     x=1                 x=w-2   x=w-1
+        //         │       │                    │       │
+        //         ▼       ▼                    ▼       ▼
+        //       ┌───┐   ┌───┐                ┌───┐   ┌───┐
+        //       │Gry│   │Wht│  ...items...   │Wht│   │Gry│
+        //       └───┘   └───┘                └───┘   └───┘
+        //       Pass 1  Pass 2               Pass 2  Pass 1
+        // ```
+        draw_dark_edge(hdc, &mut border_rect, BDR_SUNKENOUTER, BF_RECT | BF_FLAT);
+        draw_dark_edge(
+            hdc,
+            &mut border_rect,
+            BDR_SUNKENINNER,
+            BF_LEFT | BF_RIGHT | BF_FLAT,
+        );
     }
 }
 
