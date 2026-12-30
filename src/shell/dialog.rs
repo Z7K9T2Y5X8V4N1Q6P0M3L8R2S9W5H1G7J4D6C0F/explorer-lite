@@ -863,8 +863,7 @@ impl IFileDialogEvents_Impl for DialogEvents_Impl {
 /// Converts the top-level `IFileOpenDialog` window into a child of `events.host_hwnd`.
 fn attach_dialog_to_host(events: &DialogEvents_Impl, dialog: &IFileDialog, dlg_hwnd: HWND) {
     let host_hwnd = HWND(events.host_hwnd as *mut _);
-    // Cloak the top-level dialog before changing styles/reparenting so DWM never
-    // composites an intermediate frame at (0, 0) while it is still unparented.
+    // 1. Hide from DWM while still top-level so an intermediate frame at (0, 0) never flashes.
     let cloaked = unsafe {
         DwmSetWindowAttribute(
             dlg_hwnd,
@@ -876,6 +875,27 @@ fn attach_dialog_to_host(events: &DialogEvents_Impl, dialog: &IFileDialog, dlg_h
     .is_ok();
 
     let style = unsafe { GetWindowLongW(dlg_hwnd, GWL_STYLE) } as u32;
+    // 2. Truly hide it (clear WS_VISIBLE) before uncloaking so step 3 won't flash.
+    //    (Already hidden -> skip the redundant SetWindowLongW call.)
+    if (style & WS_VISIBLE.0) != 0 {
+        unsafe { SetWindowLongW(dlg_hwnd, GWL_STYLE, (style & !WS_VISIBLE.0) as i32) };
+    }
+
+    // 3. Uncloak NOW while still top-level.
+    //    `DWMWA_CLOAK` only works on top-level windows: calling this after `SetParent`
+    //    fails with `E_HANDLE` and leaves `DWM_CLOAKED_APP` stuck on Win11 (blocking mouse input).
+    if cloaked {
+        let _ = unsafe {
+            DwmSetWindowAttribute(
+                dlg_hwnd,
+                DWMWA_CLOAK,
+                std::ptr::from_ref(&FALSE).cast(),
+                size_of::<BOOL>() as u32,
+            )
+        };
+    }
+
+    // 4. Strip top-level chrome and convert to a child window style.
     let new_style = (style
         & !(WS_POPUP.0
             | WS_CAPTION.0
@@ -929,16 +949,6 @@ fn attach_dialog_to_host(events: &DialogEvents_Impl, dialog: &IFileDialog, dlg_h
         unsafe {
             let _ = ShowWindow(dlg_hwnd, SW_SHOWNOACTIVATE);
         }
-    }
-    if cloaked {
-        let _ = unsafe {
-            DwmSetWindowAttribute(
-                dlg_hwnd,
-                DWMWA_CLOAK,
-                std::ptr::from_ref(&FALSE).cast(),
-                size_of::<BOOL>() as u32,
-            )
-        };
     }
     // Flush any `set_folder()` call that happened before `dlg_hwnd` existed
     // (e.g., `ShellBrowser` navigated right after `AddressBar::new()` returned while
