@@ -20,7 +20,7 @@ thread_local! {
 }
 
 /// Packs (r, g, b) into a Win32 `COLORREF` (0x00BBGGRR).
-const fn rgb(r: u8, g: u8, b: u8) -> u32 {
+pub(crate) const fn rgb(r: u8, g: u8, b: u8) -> u32 {
     (r as u32) | ((g as u32) << 8) | ((b as u32) << 16)
 }
 

@@ -7,15 +7,16 @@ use std::sync::OnceLock;
 use windows::Win32::Foundation::{COLORREF, FALSE, HWND, LPARAM, LRESULT, RECT, TRUE, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     BDR_RAISEDINNER, BDR_RAISEDOUTER, BDR_SUNKENINNER, BDR_SUNKENOUTER, BF_ADJUST, BF_BOTTOM,
-    BF_DIAGONAL, BF_FLAT, BF_LEFT, BF_MIDDLE, BF_MONO, BF_RECT, BF_RIGHT, BF_SOFT, BF_TOP,
+    BF_DIAGONAL, BF_FLAT, BF_LEFT, BF_MIDDLE, BF_MONO, BF_RECT, BF_RIGHT, BF_SOFT, BF_TOP, BITMAP,
     BS_PATTERN, COLOR_3DDKSHADOW, COLOR_3DLIGHT, COLOR_BTNFACE, COLOR_BTNHIGHLIGHT,
     COLOR_BTNSHADOW, COLOR_BTNTEXT, COLOR_GRAYTEXT, COLOR_SCROLLBAR, COLOR_WINDOW,
     COLOR_WINDOWFRAME, COLOR_WINDOWTEXT, DFC_BUTTON, DFC_SCROLL, DFC_TYPE, DFCS_ADJUSTRECT,
     DFCS_BUTTONPUSH, DFCS_CHECKED, DFCS_FLAT, DFCS_HOT, DFCS_INACTIVE, DFCS_MONO, DFCS_PUSHED,
     DFCS_SCROLLCOMBOBOX, DFCS_SCROLLDOWN, DFCS_SCROLLLEFT, DFCS_SCROLLRIGHT, DFCS_SCROLLSIZEGRIP,
     DFCS_SCROLLSIZEGRIPRIGHT, DFCS_SCROLLUP, DFCS_STATE, DRAW_EDGE_FLAGS, DRAWEDGE_FLAGS, ERROR,
-    FillRect, GDI_REGION_TYPE, GetClipBox, GetObjectW, GetWindowDC, HBRUSH, HDC, LOGBRUSH,
-    PATINVERT, PatBlt, ReleaseDC, SelectObject, SetBkColor, SetTextColor, WindowFromDC,
+    FillRect, GDI_REGION_TYPE, GetBkColor, GetBkMode, GetClipBox, GetCurrentObject, GetObjectW,
+    GetTextColor, GetWindowDC, HBRUSH, HDC, LOGBRUSH, OBJ_BITMAP, OPAQUE, PATINVERT, PatBlt,
+    ReleaseDC, SelectObject, SetBkColor, SetTextColor, WindowFromDC,
 };
 use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -47,6 +48,16 @@ type FnFillRect = unsafe extern "system" fn(hdc: HDC, lprc: *const RECT, hbr: HB
 type FnInvertRect = unsafe extern "system" fn(hdc: HDC, lprc: *const RECT) -> BOOL;
 type FnDefWindowProcW =
     unsafe extern "system" fn(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT;
+type FnExtTextOutW = unsafe extern "system" fn(
+    hdc: HDC,
+    x: i32,
+    y: i32,
+    options: u32,
+    lprect: *const RECT,
+    lpstring: *const u16,
+    c: u32,
+    lpdx: *const i32,
+) -> BOOL;
 
 static HOOK_GET_SYS_COLOR: OnceLock<RawDetour> = OnceLock::new();
 static HOOK_GET_SYS_COLOR_BRUSH: OnceLock<RawDetour> = OnceLock::new();
@@ -57,6 +68,7 @@ static HOOK_DRAW_FRAME_CONTROL: OnceLock<RawDetour> = OnceLock::new();
 static HOOK_FILL_RECT: OnceLock<RawDetour> = OnceLock::new();
 static HOOK_INVERT_RECT: OnceLock<RawDetour> = OnceLock::new();
 static HOOK_DEF_WINDOW_PROC_W: OnceLock<RawDetour> = OnceLock::new();
+static HOOK_EXT_TEXT_OUT_W: OnceLock<RawDetour> = OnceLock::new();
 
 pub(super) fn install() -> Result<()> {
     install_detour(
@@ -112,6 +124,12 @@ pub(super) fn install() -> Result<()> {
         s!("DefWindowProcW"),
         hooked_def_window_proc_w as *const (),
         &HOOK_DEF_WINDOW_PROC_W,
+    )?;
+    install_detour(
+        w!("gdi32.dll"),
+        s!("ExtTextOutW"),
+        hooked_ext_text_out_w as *const (),
+        &HOOK_EXT_TEXT_OUT_W,
     )?;
     Ok(())
 }
@@ -1114,4 +1132,113 @@ unsafe extern "system" fn hooked_def_window_proc_w(
     }
 
     LRESULT(0)
+}
+
+/// Intercepts `gdi32!ExtTextOutW` in dark mode to catch text drawn with GDI's
+/// default black-on-white colors.
+///
+/// # Why hook `ExtTextOutW`?
+/// Some internal controls (like the search box placeholder text drawn by
+/// `DirectUIHWND`) call `DrawTextExW` without calling `SetBkColor` / `SetBkMode`
+/// first. Because GDI's default is hardcoded (opaque white background + black
+/// text), our `GetSysColor` and `WM_CTLCOLOREDIT` hooks never see it.
+///
+/// `DrawTextExW` and other text APIs all end up calling `gdi32!ExtTextOutW`,
+/// so we intercept it here and swap colors right before drawing.
+///
+/// # Note: What it checks (NOT text content)
+/// It does not match any specific string. It only checks the `hdc` state:
+/// - Dark mode is enabled on the current thread
+/// - Background mode is `OPAQUE` (fills a solid box behind the text)
+/// - Not a 1bpp black-and-white bitmap (so disabled menu text via `GrayString`
+///   isn't inverted)
+/// - Background is pure white (`#FFFFFF`) and text is pure black (`#000000`)
+unsafe extern "system" fn hooked_ext_text_out_w(
+    hdc: HDC,
+    x: i32,
+    y: i32,
+    options: u32,
+    lprect: *const RECT,
+    lpstring: *const u16,
+    c: u32,
+    lpdx: *const i32,
+) -> BOOL {
+    let Some(detour) = HOOK_EXT_TEXT_OUT_W.get() else {
+        return FALSE;
+    };
+    let original: FnExtTextOutW = unsafe { std::mem::transmute(detour.trampoline()) };
+
+    if theme::is_dark_mode_for_current_thread()
+        && !hdc.is_invalid()
+        && unsafe { GetBkMode(hdc) } == OPAQUE.0 as i32
+        && !is_monochrome_dc(hdc)
+    {
+        let bk = unsafe { GetBkColor(hdc) };
+        let fg = unsafe { GetTextColor(hdc) };
+        if bk.0 == theme::rgb(0xFF, 0xFF, 0xFF)
+            && fg.0 == theme::rgb(0x00, 0x00, 0x00)
+            && let Some(dark_bk) = theme::dark_sys_color(COLOR_WINDOW.0)
+            && let Some(dark_fg) = theme::dark_sys_color(COLOR_WINDOWTEXT.0)
+        {
+            // # Why call SetBkColor / SetTextColor twice? (Swap -> Draw -> Restore)
+            //
+            // 1. Before `original(...)`: temporarily switch `hdc` to dark background / light text
+            //    so this single text draw renders with dark colors.
+            // 2. Call `original(...)`: actually draw the text using those swapped colors.
+            // 3. After `original(...)`: immediately restore the original `bk` / `fg`.
+            //
+            // The caller owns this `hdc` and does not know we swapped its colors. Without
+            // restoring them, whatever the caller draws next on this same `hdc` could be
+            // affected by our leftover color state.
+            unsafe {
+                SetBkColor(hdc, COLORREF(dark_bk));
+                SetTextColor(hdc, COLORREF(dark_fg));
+            }
+            let res = unsafe { original(hdc, x, y, options, lprect, lpstring, c, lpdx) };
+            unsafe {
+                SetBkColor(hdc, bk);
+                SetTextColor(hdc, fg);
+            }
+            return res;
+        }
+    }
+
+    unsafe { original(hdc, x, y, options, lprect, lpstring, c, lpdx) }
+}
+
+/// Checks whether `hdc` is a 1bpp black-and-white bitmap DC.
+///
+/// For example, when drawing disabled menu text (`GrayString`), Windows first
+/// draws the text onto a pure black-and-white bitmap before turning it gray.
+/// If we swap its colors here, the disabled text gets inverted and looks broken.
+///
+/// # Flow
+///
+/// ```text
+/// is_monochrome_dc(hdc)
+/// │
+/// ├── 1. GetCurrentObject(hdc, OBJ_BITMAP) -> grab the HBITMAP currently selected into hdc
+/// │    └── invalid handle (e.g. not a memory bitmap DC) -> return false
+/// │
+/// ├── 2. GetObjectW(hbm, ..., &mut bm) -> fill a BITMAP info struct (width, height, color depth)
+/// │    └── got == 0 (query failed) -> return false
+/// │
+/// └── 3. bm.bmBitsPixel == 1?
+///      ├── true  -> 1bpp pure black & white bitmap -> skip color swap
+///      └── false -> normal color bitmap (e.g. 32bpp) -> safe to swap
+/// ```
+fn is_monochrome_dc(hdc: HDC) -> bool {
+    let hbm = unsafe { GetCurrentObject(hdc, OBJ_BITMAP) };
+    if hbm.is_invalid() {
+        return false;
+    }
+    let mut bm = BITMAP::default();
+    let got = unsafe {
+        GetObjectW(
+            hbm,
+            std::mem::size_of::<BITMAP>() as i32,
+            Some((&raw mut bm).cast()),
+        )
+    };
+    got > 0 && bm.bmBitsPixel == 1
 }
