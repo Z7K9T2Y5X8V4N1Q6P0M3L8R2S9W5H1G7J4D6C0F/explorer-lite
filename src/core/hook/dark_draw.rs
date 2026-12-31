@@ -7,8 +7,9 @@ use std::sync::OnceLock;
 use windows::Win32::Foundation::{COLORREF, FALSE, HWND, LPARAM, LRESULT, RECT, TRUE, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     BDR_RAISEDINNER, BDR_RAISEDOUTER, BDR_SUNKENINNER, BDR_SUNKENOUTER, BF_ADJUST, BF_BOTTOM,
-    BF_DIAGONAL, BF_FLAT, BF_LEFT, BF_MIDDLE, BF_MONO, BF_RECT, BF_RIGHT, BF_SOFT, BF_TOP, BITMAP,
-    BS_PATTERN, COLOR_3DDKSHADOW, COLOR_3DLIGHT, COLOR_BTNFACE, COLOR_BTNHIGHLIGHT,
+    BF_DIAGONAL, BF_DIAGONAL_ENDBOTTOMLEFT, BF_DIAGONAL_ENDBOTTOMRIGHT, BF_DIAGONAL_ENDTOPLEFT,
+    BF_DIAGONAL_ENDTOPRIGHT, BF_FLAT, BF_LEFT, BF_MIDDLE, BF_MONO, BF_RECT, BF_RIGHT, BF_SOFT,
+    BF_TOP, BITMAP, BS_PATTERN, COLOR_3DDKSHADOW, COLOR_3DLIGHT, COLOR_BTNFACE, COLOR_BTNHIGHLIGHT,
     COLOR_BTNSHADOW, COLOR_BTNTEXT, COLOR_GRAYTEXT, COLOR_SCROLLBAR, COLOR_WINDOW,
     COLOR_WINDOWFRAME, COLOR_WINDOWTEXT, DFC_BUTTON, DFC_SCROLL, DFC_TYPE, DFCS_ADJUSTRECT,
     DFCS_BUTTONPUSH, DFCS_CHECKED, DFCS_FLAT, DFCS_HOT, DFCS_INACTIVE, DFCS_MONO, DFCS_PUSHED,
@@ -217,8 +218,9 @@ unsafe extern "system" fn hooked_get_theme_sys_color_brush(htheme: isize, color_
 ///
 /// # Scope & Simplicity
 /// Typically called for non-interactive or static borders (such as scrollbar thumbs/tracks, status bar
-/// dividers, and group frames) without hover (`DFCS_HOT`) or dynamic press tracking, so it simply delegates
-/// both border and optional interior fill (`BF_MIDDLE`) directly to `draw_dark_edge`.
+/// dividers, group frames, and tab corners) without hover (`DFCS_HOT`) or dynamic press tracking:
+/// - `BF_DIAGONAL` set   -> delegates 45° diagonal corners (e.g. `SysTabControl32` tabs) to `draw_dark_diagonal_edge`.
+/// - `BF_DIAGONAL` clear -> delegates standard borders and optional `BF_MIDDLE` fill to `draw_dark_edge`.
 unsafe extern "system" fn hooked_draw_edge(
     hdc: HDC,
     qrc: *mut RECT,
@@ -228,9 +230,12 @@ unsafe extern "system" fn hooked_draw_edge(
     if theme::is_dark_mode()
         && !hdc.is_invalid()
         && let Some(rect_ref) = unsafe { qrc.as_mut() }
-        // Only handle normal rectangular borders; pass diagonal/non-standard shapes to native DrawEdge
-        && (grf_flags & BF_DIAGONAL).0 == 0
     {
+        if (grf_flags & BF_DIAGONAL).0 != 0 {
+            draw_dark_diagonal_edge(hdc, *rect_ref, edge, grf_flags);
+            return TRUE;
+        }
+
         let mut rc = *rect_ref;
         draw_dark_edge(hdc, &mut rc, edge, grf_flags);
 
@@ -311,6 +316,217 @@ unsafe extern "system" fn hooked_draw_frame_control(
     }
 
     FALSE
+}
+
+/// Color pairs for the two 1px border rings drawn by `DrawEdge`.
+///
+/// Each ring is `(top_left, bottom_right)`: the first color paints the top & left
+/// sides, and the second color paints the bottom & right sides.
+struct EdgeColors {
+    /// Outer 1px ring: `(top_left_color, bottom_right_color)`.
+    outer: Option<(i32, i32)>,
+    /// Inner 1px ring: `(top_left_color, bottom_right_color)`.
+    inner: Option<(i32, i32)>,
+}
+
+/// Resolves the `(outer, inner)` `(top_left, bottom_right)` Win32 `COLOR_*` pairs for a
+/// `DrawEdge` call in Classic Dark mode, shared by `draw_dark_edge` and `draw_dark_diagonal_edge`.
+///
+/// REF: <https://github.com/reactos/reactos/blob/master/win32ss/user/user32/windows/draw.c>
+fn resolve_edge_colors(edge: DRAWEDGE_FLAGS, flags: DRAW_EDGE_FLAGS) -> EdgeColors {
+    // `BF_SOFT`: Low-contrast attribute present on toolbar buttons, status bars, and header dividers.
+    //
+    // - Without BF_SOFT:
+    //   Outer = glaring pure white, Inner = shadow/gray. The sharp contrast creates two distinct
+    //   steps, making the heavy 2px 3D bevel glaringly obvious.
+    // - With BF_SOFT:
+    //   Outer is dimmed and Inner is balanced. By collapsing the contrast across both rings,
+    //   the two steps blend together, tricking the eye into seeing an apparent 1px-thin frame.
+    let bf_soft = (flags & BF_SOFT).0 != 0;
+
+    // 1. Monochrome mode (`BF_MONO`): zero 3D regardless of raised/sunken/etched/bump.
+    //    Single 1px solid outline (`COLOR_WINDOWFRAME`) on all sides; no inner ring.
+    if (flags & BF_MONO).0 != 0 {
+        return EdgeColors {
+            outer: Some((COLOR_WINDOWFRAME.0, COLOR_WINDOWFRAME.0)),
+            inner: None,
+        };
+    }
+    // 2. Flat mode (`BF_FLAT`): zero 3D regardless of raised/sunken/etched/bump.
+    //    Outer 1px ring (`COLOR_BTNSHADOW`) + inner 1px ring (`COLOR_BTNFACE`, blends into the
+    //    background, so visually it looks like a softer/lighter 1px line than `BF_MONO`).
+    if (flags & BF_FLAT).0 != 0 {
+        let outer = ((edge & (BDR_RAISEDOUTER | BDR_SUNKENOUTER)).0 != 0)
+            .then_some((COLOR_BTNSHADOW.0, COLOR_BTNSHADOW.0));
+        let inner = ((edge & (BDR_RAISEDINNER | BDR_SUNKENINNER)).0 != 0)
+            .then_some((COLOR_BTNFACE.0, COLOR_BTNFACE.0));
+        return EdgeColors { outer, inner };
+    }
+    // 3. Default 3D mode: classic raised / sunken bevel with light-source physics
+    //
+    // Palette contrast map (Top-Left `tl` vs. Bottom-Right `br`):
+    // ├── Unpressed (Raised Bevel):
+    // │   ├── Outer (pass 1): tl = COLOR_BTNHIGHLIGHT (white) / br = COLOR_3DDKSHADOW (black)
+    // │   └── Inner (pass 2): tl = COLOR_3DLIGHT (gray)       / br = COLOR_BTNSHADOW (shadow)
+    // │       (Creates an outward-protruding 3D button illusion)
+    // │
+    // └── Pressed (Sunken Bevel): Colors are inverted!
+    //     ├── Outer (pass 1): tl = COLOR_3DDKSHADOW (black) / br = COLOR_BTNHIGHLIGHT (white)
+    //     └── Inner (pass 2): tl = COLOR_BTNSHADOW (shadow) / br = COLOR_3DLIGHT (gray)
+    //         (Creates an inward-depressed cavity illusion)
+    let outer = if (edge & BDR_RAISEDOUTER).0 != 0 {
+        let tl_color = if bf_soft {
+            COLOR_3DLIGHT.0
+        } else {
+            COLOR_BTNHIGHLIGHT.0
+        };
+        Some((tl_color, COLOR_3DDKSHADOW.0))
+    } else if (edge & BDR_SUNKENOUTER).0 != 0 {
+        let tl_color = if bf_soft {
+            COLOR_BTNSHADOW.0
+        } else {
+            COLOR_3DDKSHADOW.0
+        };
+        Some((tl_color, COLOR_BTNHIGHLIGHT.0))
+    } else {
+        None
+    };
+
+    let inner = if (edge & BDR_RAISEDINNER).0 != 0 {
+        let tl_color = if bf_soft {
+            COLOR_BTNHIGHLIGHT.0
+        } else {
+            COLOR_3DLIGHT.0
+        };
+        Some((tl_color, COLOR_BTNSHADOW.0))
+    } else if (edge & BDR_SUNKENINNER).0 != 0 {
+        let tl_color = if bf_soft {
+            COLOR_3DDKSHADOW.0
+        } else {
+            COLOR_BTNSHADOW.0
+        };
+        Some((tl_color, COLOR_3DLIGHT.0))
+    } else {
+        None
+    };
+
+    EdgeColors { outer, inner }
+}
+
+/// Draws a 45° diagonal border in dark mode for `DrawEdge(..., BF_DIAGONAL*)`
+/// (e.g., the slanted top-left `/` and top-right `\` corners of tabs in
+/// Properties dialogs' `SysTabControl32`).
+///
+/// REF: <https://github.com/reactos/reactos/blob/master/win32ss/user/user32/windows/draw.c>
+fn draw_dark_diagonal_edge(hdc: HDC, rc: RECT, edge: DRAWEDGE_FLAGS, flags: DRAW_EDGE_FLAGS) {
+    // 1. steps = min(width, height) -> max 1px dots that fit inside `rc`
+    //    (The diagonal is always drawn inside the bounding rect `rc`.)
+    //    Example: 4x5 rect (steps = min(4, 5) = 4):
+    //         0 1 2 3
+    //       ┌─────────┐
+    //     0 │ ■       │
+    //     1 │   ■     │
+    //     2 │     ■   │
+    //     3 │       ■ │  <- hits the right edge at step 4
+    //     4 │         │  X  (step 5 would go outside `rc`)
+    //       └─────────┘
+    let steps = (rc.right - rc.left).min(rc.bottom - rc.top);
+    if steps <= 0 {
+        return;
+    }
+
+    // 2. Keep only diagonal + direction bits (ignore BF_SOFT / BF_FLAT / BF_MONO / etc.)
+    //    so extra flags don't break matching. The original `flags` is still passed to
+    //    `resolve_edge_colors` below.
+    //
+    //        /─────────\   <- normal tab (up):   ENDTOPRIGHT `/`    | ENDBOTTOMRIGHT `\`
+    //       │           │
+    //        \─────────/   <- bottom tab (down): ENDTOPLEFT  `\`    | ENDBOTTOMLEFT  `/`
+    //       (left: lit `tl`)                                         (right: shadow `br`)
+    //
+    //    ├── BF_DIAGONAL_ENDTOPRIGHT    -> ends at top-right    `/` (e.g. tab top-left corner, lit `tl`)
+    //    ├── BF_DIAGONAL_ENDBOTTOMRIGHT -> ends at bottom-right `\` (e.g. tab top-right corner, shadow `br`)
+    //    ├── BF_DIAGONAL_ENDBOTTOMLEFT  -> ends at bottom-left  `/` (e.g. box bottom-right corner, shadow `br`)
+    //    └── BF_DIAGONAL_ENDTOPLEFT     -> ends at top-left     `\` (e.g. box bottom-left corner, lit `tl`)
+    let dir = flags & (BF_DIAGONAL | BF_RECT);
+
+    // 3. `resolve_edge_colors` returns a `(tl, br)` pair for each ring, but a single diagonal
+    //    line only needs ONE color: left-side corners are lit (`tl`), right-side corners are shadow (`br`).
+    let pick = |(tl, br)| match dir {
+        // `/`
+        // `\`
+        BF_DIAGONAL_ENDTOPRIGHT | BF_DIAGONAL_ENDTOPLEFT => Some(tl),
+        // `\`
+        // `/`
+        BF_DIAGONAL_ENDBOTTOMRIGHT | BF_DIAGONAL_ENDBOTTOMLEFT => Some(br),
+        _ => None, // invalid direction -> skip drawing
+    };
+    let colors = resolve_edge_colors(edge, flags);
+
+    // 4. Draw a 45° line pixel-by-pixel with 1x1 `FillRect` dots.
+    let draw_diag = |color_id, offset| {
+        let Some(brush) = theme::dark_sys_color_brush(color_id) else {
+            return;
+        };
+        // Step-by-step example: `BF_DIAGONAL_ENDTOPRIGHT` (`/`, here it's ENDTOPRIGHT so the start point is bottom-left)
+        // on a 3x3 box (`rc.left=0, rc.top=0, rc.right=3, rc.bottom=3`, `steps=3`, ■ = outer, □ = inner).
+        // Formula: `(x, y) = (rc.left + offset + index, rc.bottom - 1 - index)`
+        //
+        // Pass 1: outer (`offset = 0`, loop `0..(3 - 0)` -> 3 dots)
+        //   index=0: (0+0+0, 3-1-0) = (0, 2)    index=1: (0+0+1, 3-1-1) = (1, 1)    index=2: (0+0+2, 3-1-2) = (2, 0)
+        //        0   1   2                           0   1   2                           0   1   2
+        //      ┌───┬───┬───┐                       ┌───┬───┬───┐                       ┌───┬───┬───┐
+        //    0 │   │   │   │                     0 │   │   │   │                     0 │   │   │ ■ │
+        //      ├───┼───┼───┤                       ├───┼───┼───┤                       ├───┼───┼───┤
+        //    1 │   │   │   │                     1 │   │ ■ │   │                     1 │   │ ■ │   │
+        //      ├───┼───┼───┤                       ├───┼───┼───┤                       ├───┼───┼───┤
+        //    2 │ ■ │   │   │                     2 │ ■ │   │   │                     2 │ ■ │   │   │
+        //      └───┴───┴───┘                       └───┴───┴───┘                       └───┴───┴───┘
+        //
+        // Pass 2: inner (`offset = 1`, loop `0..(3 - 1)` -> 2 dots, shifted 1px right)
+        //   index=0: (0+1+0, 3-1-0) = (1, 2)    index=1: (0+1+1, 3-1-1) = (2, 1)
+        //        0   1   2                           0   1   2
+        //      ┌───┬───┬───┐                       ┌───┬───┬───┐
+        //    0 │   │   │ ■ │                     0 │   │   │ ■ │
+        //      ├───┼───┼───┤                       ├───┼───┼───┤
+        //    1 │   │ ■ │   │                     1 │   │ ■ │ □ │
+        //      ├───┼───┼───┤                       ├───┼───┼───┤
+        //    2 │ ■ │ □ │   │                     2 │ ■ │ □ │   │
+        //      └───┴───┴───┘                       └───┴───┴───┘
+        //
+        // (The other 3 directions follow the exact same pattern.)
+        for index in 0..(steps - offset) {
+            let (x, y) = match dir {
+                // `/`
+                BF_DIAGONAL_ENDTOPRIGHT => (rc.left + offset + index, rc.bottom - 1 - index),
+                // `\`
+                BF_DIAGONAL_ENDBOTTOMRIGHT => (rc.left + index, rc.top + offset + index),
+                // `/`
+                BF_DIAGONAL_ENDBOTTOMLEFT => (rc.right - 1 - offset - index, rc.top + index),
+                // `\`
+                BF_DIAGONAL_ENDTOPLEFT => (rc.right - 1 - index, rc.bottom - 1 - offset - index),
+                _ => return,
+            };
+            let px = RECT {
+                left: x,
+                top: y,
+                right: x + 1,
+                bottom: y + 1,
+            };
+            unsafe { FillRect(hdc, &raw const px, brush) };
+        }
+    };
+
+    if let Some(pair) = colors.outer
+        && let Some(color_id) = pick(pair)
+    {
+        draw_diag(color_id, 0); // outer ring
+    }
+    if let Some(pair) = colors.inner
+        && let Some(color_id) = pick(pair)
+    {
+        draw_diag(color_id, 1); // inner ring (1px inward)
+    }
 }
 
 /// Custom dark-mode drawing engine for classic Win32 borders (`DrawEdge`).
@@ -403,75 +619,14 @@ fn draw_dark_edge(hdc: HDC, rc: &mut RECT, edge: DRAWEDGE_FLAGS, flags: DRAW_EDG
         }
     };
 
-    // `BF_SOFT`: Low-contrast attribute present on toolbar buttons, status bars, and header dividers.
-    //
-    // - Without BF_SOFT:
-    //   Outer = glaring pure white, Inner = shadow/gray. The sharp contrast creates two distinct
-    //   steps, making the heavy 2px 3D bevel glaringly obvious.
-    // - With BF_SOFT:
-    //   Outer is dimmed and Inner is balanced. By collapsing the contrast across both rings,
-    //   the two steps blend together, tricking the eye into seeing an apparent 1px-thin frame.
-    let bf_soft = (flags & BF_SOFT).0 != 0;
-
-    // 1. Monochrome mode: zero 3D, uniform outline on all sides
-    if (flags & BF_MONO).0 != 0 {
-        draw_pass(COLOR_WINDOWFRAME.0, COLOR_WINDOWFRAME.0);
+    // Pick dark-mode (top_left, bottom_right) colors for each 1px ring, then paint
+    // outer first and inner second (each `draw_pass` shrinks `rc` inward by 1px).
+    let colors = resolve_edge_colors(edge, flags);
+    if let Some((tl, br)) = colors.outer {
+        draw_pass(tl, br);
     }
-    // 2. Flat mode: dark outline + flat body fill
-    else if (flags & BF_FLAT).0 != 0 {
-        if (edge & (BDR_RAISEDOUTER | BDR_SUNKENOUTER)).0 != 0 {
-            draw_pass(COLOR_BTNSHADOW.0, COLOR_BTNSHADOW.0);
-        }
-        if (edge & (BDR_RAISEDINNER | BDR_SUNKENINNER)).0 != 0 {
-            draw_pass(COLOR_BTNFACE.0, COLOR_BTNFACE.0);
-        }
-    }
-    // 3. Default 3D mode: classic raised / sunken bevel with light-source physics
-    //
-    // Palette contrast map (Top-Left `tl` vs. Bottom-Right `br`):
-    // ├── Unpressed (Raised Bevel):
-    // │   ├── Outer (pass 1): tl = COLOR_BTNHIGHLIGHT (white) / br = COLOR_3DDKSHADOW (black)
-    // │   └── Inner (pass 2): tl = COLOR_3DLIGHT (gray)       / br = COLOR_BTNSHADOW (shadow)
-    // │       (Creates an outward-protruding 3D button illusion)
-    // │
-    // └── Pressed (Sunken Bevel): Colors are inverted!
-    //     ├── Outer (pass 1): tl = COLOR_3DDKSHADOW (black) / br = COLOR_BTNHIGHLIGHT (white)
-    //     └── Inner (pass 2): tl = COLOR_BTNSHADOW (shadow) / br = COLOR_3DLIGHT (gray)
-    //         (Creates an inward-depressed cavity illusion)
-    //
-    // Finally, if `BF_MIDDLE` is set, `COLOR_BTNFACE` fills the remaining 2px-shrunk core like a paint bucket.
-    else {
-        if (edge & BDR_RAISEDOUTER).0 != 0 {
-            let tl_color = if bf_soft {
-                COLOR_3DLIGHT.0
-            } else {
-                COLOR_BTNHIGHLIGHT.0
-            };
-            draw_pass(tl_color, COLOR_3DDKSHADOW.0);
-        } else if (edge & BDR_SUNKENOUTER).0 != 0 {
-            let tl_color = if bf_soft {
-                COLOR_BTNSHADOW.0
-            } else {
-                COLOR_3DDKSHADOW.0
-            };
-            draw_pass(tl_color, COLOR_BTNHIGHLIGHT.0);
-        }
-
-        if (edge & BDR_RAISEDINNER).0 != 0 {
-            let tl_color = if bf_soft {
-                COLOR_BTNHIGHLIGHT.0
-            } else {
-                COLOR_3DLIGHT.0
-            };
-            draw_pass(tl_color, COLOR_BTNSHADOW.0);
-        } else if (edge & BDR_SUNKENINNER).0 != 0 {
-            let tl_color = if bf_soft {
-                COLOR_3DDKSHADOW.0
-            } else {
-                COLOR_BTNSHADOW.0
-            };
-            draw_pass(tl_color, COLOR_3DLIGHT.0);
-        }
+    if let Some((tl, br)) = colors.inner {
+        draw_pass(tl, br);
     }
 
     // NOTE:
