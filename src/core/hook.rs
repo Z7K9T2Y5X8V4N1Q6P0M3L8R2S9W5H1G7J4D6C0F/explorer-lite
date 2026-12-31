@@ -45,7 +45,6 @@ impl HookGuard {
     /// `DefWindowProcW`, and DWM transitions).
     pub fn install() -> Result<Self> {
         theme::refresh_dark_mode_state();
-        theme::enable_dark_hooks_for_current_thread();
 
         nt::install()?;
         dark_draw::install()?;
@@ -68,7 +67,6 @@ impl HookGuard {
 
     /// Installs only the thread-local DWM transition suppression hook on the current thread.
     pub fn install_thread_msg_preprocess_hook() -> Result<Self> {
-        theme::enable_dark_hooks_for_current_thread();
         let wnd_msg_preprocess_hook = unsafe {
             SetWindowsHookExW(
                 WH_CALLWNDPROC,

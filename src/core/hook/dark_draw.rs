@@ -1,4 +1,4 @@
-//! Dark-mode system color, GDI border/control painting, and `DefWindowProcW` hooks.
+//! Dark-mode system color, GDI border/control painting, `DefWindowProcW`, and `DefDlgProcW` hooks.
 
 use crate::core::hook::install_detour;
 use crate::core::theme;
@@ -20,11 +20,11 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::{
-    GA_ROOT, GCLP_HBRBACKGROUND, GWL_EXSTYLE, GWL_STYLE, GetAncestor, GetClassLongPtrW,
-    GetClassNameW, GetClientRect, GetWindowLongW, GetWindowRect, PRF_NONCLIENT, WM_CTLCOLOREDIT,
-    WM_ERASEBKGND, WM_NCDESTROY, WM_NCPAINT, WM_PAINT, WM_PRINT, WS_BORDER, WS_CAPTION,
-    WS_EX_CLIENTEDGE, WS_EX_DLGMODALFRAME, WS_EX_STATICEDGE, WS_EX_WINDOWEDGE, WS_HSCROLL,
-    WS_THICKFRAME, WS_VSCROLL,
+    GCLP_HBRBACKGROUND, GWL_EXSTYLE, GWL_STYLE, GetClassLongPtrW, GetClassNameW, GetClientRect,
+    GetWindowLongW, GetWindowRect, PRF_NONCLIENT, WM_CTLCOLORBTN, WM_CTLCOLORDLG, WM_CTLCOLOREDIT,
+    WM_CTLCOLORSTATIC, WM_ERASEBKGND, WM_NCDESTROY, WM_NCPAINT, WM_PAINT, WM_PRINT, WS_BORDER,
+    WS_CAPTION, WS_EX_CLIENTEDGE, WS_EX_DLGMODALFRAME, WS_EX_STATICEDGE, WS_EX_WINDOWEDGE,
+    WS_HSCROLL, WS_THICKFRAME, WS_VSCROLL,
 };
 use windows::core::{BOOL, Result, s, w};
 
@@ -58,6 +58,8 @@ type FnExtTextOutW = unsafe extern "system" fn(
     c: u32,
     lpdx: *const i32,
 ) -> BOOL;
+type FnDefDlgProcW =
+    unsafe extern "system" fn(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT;
 
 static HOOK_GET_SYS_COLOR: OnceLock<RawDetour> = OnceLock::new();
 static HOOK_GET_SYS_COLOR_BRUSH: OnceLock<RawDetour> = OnceLock::new();
@@ -69,6 +71,7 @@ static HOOK_FILL_RECT: OnceLock<RawDetour> = OnceLock::new();
 static HOOK_INVERT_RECT: OnceLock<RawDetour> = OnceLock::new();
 static HOOK_DEF_WINDOW_PROC_W: OnceLock<RawDetour> = OnceLock::new();
 static HOOK_EXT_TEXT_OUT_W: OnceLock<RawDetour> = OnceLock::new();
+static HOOK_DEF_DLG_PROC_W: OnceLock<RawDetour> = OnceLock::new();
 
 pub(super) fn install() -> Result<()> {
     install_detour(
@@ -131,6 +134,12 @@ pub(super) fn install() -> Result<()> {
         hooked_ext_text_out_w as *const (),
         &HOOK_EXT_TEXT_OUT_W,
     )?;
+    install_detour(
+        w!("user32.dll"),
+        s!("DefDlgProcW"),
+        hooked_def_dlg_proc_w as *const (),
+        &HOOK_DEF_DLG_PROC_W,
+    )?;
     Ok(())
 }
 
@@ -140,7 +149,7 @@ pub(super) fn install() -> Result<()> {
 /// or dialogs) asks Windows for a standard color or brush, we return our Classic Dark palette instead
 /// of the default light theme.
 unsafe extern "system" fn hooked_get_sys_color(index: i32) -> u32 {
-    if theme::is_dark_mode_for_current_thread()
+    if theme::is_dark_mode()
         && let Some(color) = theme::dark_sys_color(index)
     {
         return color;
@@ -155,7 +164,7 @@ unsafe extern "system" fn hooked_get_sys_color(index: i32) -> u32 {
 }
 
 unsafe extern "system" fn hooked_get_sys_color_brush(index: i32) -> HBRUSH {
-    if theme::is_dark_mode_for_current_thread()
+    if theme::is_dark_mode()
         && let Some(brush) = theme::dark_sys_color_brush(index)
     {
         return brush;
@@ -170,7 +179,7 @@ unsafe extern "system" fn hooked_get_sys_color_brush(index: i32) -> HBRUSH {
 }
 
 unsafe extern "system" fn hooked_get_theme_sys_color(htheme: isize, color_id: i32) -> u32 {
-    if theme::is_dark_mode_for_current_thread()
+    if theme::is_dark_mode()
         && let Some(color) = theme::dark_sys_color(color_id)
     {
         return color;
@@ -185,7 +194,7 @@ unsafe extern "system" fn hooked_get_theme_sys_color(htheme: isize, color_id: i3
 }
 
 unsafe extern "system" fn hooked_get_theme_sys_color_brush(htheme: isize, color_id: i32) -> HBRUSH {
-    if theme::is_dark_mode_for_current_thread()
+    if theme::is_dark_mode()
         && let Some(brush) = theme::dark_sys_color_brush(color_id)
     {
         return brush;
@@ -216,9 +225,8 @@ unsafe extern "system" fn hooked_draw_edge(
     edge: DRAWEDGE_FLAGS,
     grf_flags: DRAW_EDGE_FLAGS,
 ) -> BOOL {
-    if theme::is_dark_mode_for_current_thread()
+    if theme::is_dark_mode()
         && !hdc.is_invalid()
-        && !is_excluded_dialog_dc(hdc)
         && let Some(rect_ref) = unsafe { qrc.as_mut() }
         // Only handle normal rectangular borders; pass diagonal/non-standard shapes to native DrawEdge
         && (grf_flags & BF_DIAGONAL).0 == 0
@@ -272,9 +280,8 @@ unsafe extern "system" fn hooked_draw_frame_control(
     u_type: DFC_TYPE,
     u_state: DFCS_STATE,
 ) -> BOOL {
-    if theme::is_dark_mode_for_current_thread()
+    if theme::is_dark_mode()
         && !hdc.is_invalid()
-        && !is_excluded_dialog_dc(hdc)
         && let Some(rect_ref) = unsafe { lprc.as_mut() }
     {
         if u_type == DFC_BUTTON && (u_state & DFCS_BUTTONPUSH).0 != 0 {
@@ -709,10 +716,7 @@ fn draw_dark_scroll_control(hdc: HDC, rc: &mut RECT, u_state: DFCS_STATE) {
 /// Intercepts `user32!FillRect` during dark mode to replace `user32`'s internal
 /// `BS_PATTERN` dithered scrollbar-track brush (`gpsi->hbrGray`) with our dark `COLOR_SCROLLBAR` brush.
 unsafe extern "system" fn hooked_fill_rect(hdc: HDC, lprc: *const RECT, hbr: HBRUSH) -> i32 {
-    let brush = if theme::is_dark_mode_for_current_thread()
-        && !hbr.is_invalid()
-        && !is_excluded_dialog_dc(hdc)
-    {
+    let brush = if theme::is_dark_mode() && !hbr.is_invalid() {
         let mut lb = LOGBRUSH::default();
         let got = unsafe {
             GetObjectW(
@@ -739,47 +743,6 @@ unsafe extern "system" fn hooked_fill_rect(hdc: HDC, lprc: *const RECT, hbr: HBR
     }
 
     0
-}
-
-/// Returns `true` if `hwnd` belongs to a standalone native Win32 dialog (`#32770`, such as
-/// Shell Properties sheets or copy/delete prompts) that should keep standard light styling.
-///
-/// # Why inspect the top-level ancestor (`GA_ROOT`):
-/// 1. Catches child controls in system popups:
-///    Buttons and inputs only report `"Button"` or `"Edit"`. Tracing up to their top-level
-///    window exposes the `#32770` parent.
-/// 2. Prevents falsely excluding our own address bar:
-///    Our top address bar is internally an `#32770` dialog too, but because it is embedded
-///    inside our main window, its `GA_ROOT` resolves to `ExplorerLiteWClass` (not `#32770`),
-///    so it is not falsely excluded.
-fn is_excluded_dialog_window(hwnd: HWND) -> bool {
-    if hwnd.0.is_null() {
-        return false;
-    }
-
-    let root = unsafe { GetAncestor(hwnd, GA_ROOT) };
-    // Simply put, this catches the "bare canvas" during creation and teardown.
-    // When the dialog opens (before child controls exist) or closes (after children are unlinked),
-    // the parent-child chain can break, causing `GA_ROOT` to return NULL.
-    // Falling back to `hwnd` directly catches this bare `#32770` background, preventing our dark
-    // hooks from flashing a jarring black surface across a system popup that is meant to stay
-    // excluded in light mode during its brief creation or teardown moment.
-    let target = if root.0.is_null() { hwnd } else { root };
-
-    let mut cls = [0u16; 16];
-    let len = unsafe { GetClassNameW(target, &mut cls) } as usize;
-    let dialog_cls = w!("#32770");
-
-    len > 0 && &cls[..len] == unsafe { dialog_cls.as_wide() }
-}
-
-/// Returns `true` when `hdc` is associated with an excluded top-level Win32 dialog.
-fn is_excluded_dialog_dc(hdc: HDC) -> bool {
-    if hdc.is_invalid() {
-        return false;
-    }
-
-    is_excluded_dialog_window(unsafe { WindowFromDC(hdc) })
 }
 
 /// Returns `true` when `hdc` belongs to a Win32 `"ScrollBar"` control.
@@ -822,9 +785,8 @@ fn is_scrollbar_dc(hdc: HDC) -> bool {
 ///      └──> SelectObject(hdc, old_brush) returns the original brush & exits
 /// ```
 unsafe extern "system" fn hooked_invert_rect(hdc: HDC, lprc: *const RECT) -> BOOL {
-    if theme::is_dark_mode_for_current_thread()
+    if theme::is_dark_mode()
         && !hdc.is_invalid()
-        && !is_excluded_dialog_dc(hdc)
         && is_scrollbar_dc(hdc)
         && let Some(rc) = unsafe { lprc.as_ref() }
         && let Some(brush) = theme::dark_scroll_invert_brush()
@@ -949,7 +911,7 @@ unsafe extern "system" fn combo_lbox_proc(
     //
     // Repainting via `paint_dark_border` after `DefSubclassProc` on all three messages keeps
     // both the outer 1px border and inner left/right lines dark regardless of animation settings.
-    if matches!(msg, WM_NCPAINT | WM_PAINT) && theme::is_dark_mode_for_current_thread() {
+    if matches!(msg, WM_NCPAINT | WM_PAINT) && theme::is_dark_mode() {
         // Let the default handler paint items and any `WS_VSCROLL` scrollbar first, then overwrite
         // the light border (and inner left/right 1px lines) via `paint_dark_border`.
         let res = unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) };
@@ -959,7 +921,7 @@ unsafe extern "system" fn combo_lbox_proc(
         return res;
     }
     if msg == WM_PRINT
-        && theme::is_dark_mode_for_current_thread()
+        && theme::is_dark_mode()
         && (lparam.0 & PRF_NONCLIENT as isize) != 0
         && wparam.0 != 0
     {
@@ -1063,14 +1025,52 @@ fn paint_dark_static_edge(hwnd: HWND) -> Option<LRESULT> {
         right: rect.right - rect.left,
         bottom: rect.bottom - rect.top,
     };
-    // Call `draw_dark_edge` directly instead of `DrawEdge` so `hooked_draw_edge`'s
-    // `is_excluded_dialog_dc` check does not revert `#32770` file dialog address bars to light edges.
+    // Call `draw_dark_edge` directly instead of `DrawEdge` for `#32770` file dialog address bars.
     draw_dark_edge(dc.hdc, &mut border_rect, BDR_SUNKENOUTER, BF_RECT);
 
     Some(LRESULT(0))
 }
 
-/// Intercepts `user32!DefWindowProcW` to override light-mode `gpsi` defaults during dark mode.
+/// Intercepts `user32!DefDlgProcW` (the default fallback handler for `#32770`
+/// dialogs — the dialog equivalent of `DefWindowProcW`) in dark mode.
+///
+/// # Why hook this?
+/// `#32770` dialogs (Properties, confirmation prompts, "Save search", etc.)
+/// fall through to `DefDlgProcW` instead of `DefWindowProcW`, so we hook it
+/// too to give them dark `WM_CTLCOLOR*` colors and brushes.
+unsafe extern "system" fn hooked_def_dlg_proc_w(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    if theme::is_dark_mode()
+        && let Some(result) = handle_dark_ctlcolor(msg, wparam)
+    {
+        return result;
+    }
+
+    if let Some(detour) = HOOK_DEF_DLG_PROC_W.get() {
+        let original: FnDefDlgProcW = unsafe { std::mem::transmute(detour.trampoline()) };
+        return unsafe { original(hwnd, msg, wparam, lparam) };
+    }
+
+    LRESULT(0)
+}
+
+/// Intercepts `user32!DefWindowProcW` (the default fallback handler for regular
+/// windows) in dark mode.
+///
+/// # Why hook this?
+/// When a window or control doesn't handle these messages itself, they fall
+/// through to `DefWindowProcW`, which reads hardcoded light colors from kernel
+/// memory (`gpsi`) and skips our `GetSysColor*` hooks:
+/// - `WM_ERASEBKGND` — e.g., newly exposed strips when resizing or relayouting
+///   child containers registered with a `COLOR_* + 1` class brush.
+/// - `WM_CTLCOLOR*`  — e.g., plain `Edit` boxes, `Static` labels, or `Button`
+///   controls inside a regular container window (otherwise white background).
+/// - `WM_NCPAINT`    — e.g., the 1px `WS_EX_STATICEDGE` frame around the
+///   `msctls_progress32` address bar (otherwise drawn `#A0A0A0` / `#FFFFFF`).
 unsafe extern "system" fn hooked_def_window_proc_w(
     hwnd: HWND,
     msg: u32,
@@ -1080,47 +1080,28 @@ unsafe extern "system" fn hooked_def_window_proc_w(
     // 1. Background erase:
     // By default, `win32k` unpacks biased `hbrBackground` indices (`1..=31`) from its kernel
     // light-mode `gpsi` brush table (bypassing our `GetSysColorBrush` hook). Fill the dirty
-    // region with the matching dark brush instead, and skip standalone `#32770` dialogs:
-    // - e.g. "Save search" (`IFileDialog`), `MessageBox` / confirmation / error prompts on our
-    //   UI thread, and Shell Properties / copy-progress dialogs (usually on Shell threads).
-    // - Our embedded `AddressBar` is also `#32770` internally, but its `GA_ROOT` is
-    //   `ExplorerLiteWClass`, so it is NOT skipped.
+    // region with the matching dark brush instead.
     if msg == WM_ERASEBKGND
-        && theme::is_dark_mode_for_current_thread()
-        && !is_excluded_dialog_window(hwnd)
+        && theme::is_dark_mode()
         && wparam.0 != 0
         && let Some(result) = erase_dark_background(hwnd, HDC(wparam.0 as *mut _))
     {
         return result;
     }
 
-    // 2. Edit control colors:
-    // `win32k`'s default `WM_CTLCOLOREDIT` handler uses its light-mode `gpsi` colors, leaving
-    // white edit boxes inside our UI threads. Both parts are required:
-    // - `SetBkColor` / `SetTextColor` style the background behind each character cell and text.
-    // - The returned `HBRUSH` fills the rest of the edit box (empty space and padding).
-    if msg == WM_CTLCOLOREDIT
-        && theme::is_dark_mode_for_current_thread()
-        && let Some(brush) = theme::dark_sys_color_brush(COLOR_WINDOW.0)
+    // 2. Control & dialog colors:
+    if theme::is_dark_mode()
+        && let Some(result) = handle_dark_ctlcolor(msg, wparam)
     {
-        let hdc = HDC(wparam.0 as *mut _);
-        if !hdc.is_invalid() {
-            if let Some(bg) = theme::dark_sys_color(COLOR_WINDOW.0) {
-                unsafe { SetBkColor(hdc, COLORREF(bg)) };
-            }
-            if let Some(fg) = theme::dark_sys_color(COLOR_WINDOWTEXT.0) {
-                unsafe { SetTextColor(hdc, COLORREF(fg)) };
-            }
-        }
-        return LRESULT(brush.0 as isize);
+        return result;
     }
 
     // 3. Address bar outer border:
     // `win32k` paints `WS_EX_STATICEDGE` in `DefWindowProcW(WM_NCPAINT)` with hardcoded light
     // `gpsi` brushes (`#A0A0A0` / `#FFFFFF`). Repaint the 1px sunken frame ourselves so
-    // `msctls_progress32` address bars stay dark (without excluding `#32770` dialogs like "Save search").
+    // `msctls_progress32` address bars stay dark (including in `#32770` dialogs like "Save search").
     if msg == WM_NCPAINT
-        && theme::is_dark_mode_for_current_thread()
+        && theme::is_dark_mode()
         && let Some(result) = paint_dark_static_edge(hwnd)
     {
         return result;
@@ -1132,6 +1113,39 @@ unsafe extern "system" fn hooked_def_window_proc_w(
     }
 
     LRESULT(0)
+}
+
+/// Gives default `WM_CTLCOLOR*` messages dark text/background colors and a dark `HBRUSH`.
+///
+/// # Why this exists
+/// Before painting an edit box, static text, button, or dialog background, Windows
+/// asks its parent for colors via `WM_CTLCOLOR*`. If the parent doesn't handle it,
+/// the message falls through to `DefWindowProcW` or `DefDlgProcW`, which read
+/// hardcoded light colors from kernel memory (`gpsi`) and skip our `GetSysColor*`
+/// hooks.
+///
+/// Shared by both `hooked_def_window_proc_w` and `hooked_def_dlg_proc_w`.
+/// Returns `None` if this message isn't asking for control colors, so the caller
+/// passes it back to Windows unchanged.
+fn handle_dark_ctlcolor(msg: u32, wparam: WPARAM) -> Option<LRESULT> {
+    // Pick (background, text) colors based on which control is asking:
+    let (bg_idx, fg_idx) = match msg {
+        WM_CTLCOLOREDIT => (COLOR_WINDOW.0, COLOR_WINDOWTEXT.0), // edit boxes (pure black bg)
+        WM_CTLCOLORDLG | WM_CTLCOLORSTATIC => (COLOR_BTNFACE.0, COLOR_WINDOWTEXT.0), // dialog bg & labels
+        WM_CTLCOLORBTN => (COLOR_BTNFACE.0, COLOR_BTNTEXT.0), // buttons / checkboxes / radios
+        _ => return None, // not a WM_CTLCOLOR* message we handle -> let Windows handle it
+    };
+    let brush = theme::dark_sys_color_brush(bg_idx)?;
+    let hdc = HDC(wparam.0 as *mut _);
+    if !hdc.is_invalid() {
+        if let Some(bg) = theme::dark_sys_color(bg_idx) {
+            unsafe { SetBkColor(hdc, COLORREF(bg)) };
+        }
+        if let Some(fg) = theme::dark_sys_color(fg_idx) {
+            unsafe { SetTextColor(hdc, COLORREF(fg)) };
+        }
+    }
+    Some(LRESULT(brush.0 as isize))
 }
 
 /// Intercepts `gdi32!ExtTextOutW` in dark mode to catch text drawn with GDI's
@@ -1148,7 +1162,7 @@ unsafe extern "system" fn hooked_def_window_proc_w(
 ///
 /// # Note: What it checks (NOT text content)
 /// It does not match any specific string. It only checks the `hdc` state:
-/// - Dark mode is enabled on the current thread
+/// - Dark mode is enabled
 /// - Background mode is `OPAQUE` (fills a solid box behind the text)
 /// - Not a 1bpp black-and-white bitmap (so disabled menu text via `GrayString`
 ///   isn't inverted)
@@ -1168,7 +1182,7 @@ unsafe extern "system" fn hooked_ext_text_out_w(
     };
     let original: FnExtTextOutW = unsafe { std::mem::transmute(detour.trampoline()) };
 
-    if theme::is_dark_mode_for_current_thread()
+    if theme::is_dark_mode()
         && !hdc.is_invalid()
         && unsafe { GetBkMode(hdc) } == OPAQUE.0 as i32
         && !is_monochrome_dc(hdc)

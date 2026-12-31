@@ -1,6 +1,5 @@
 //! System dark mode detection and Classic Dark color palette management.
 
-use std::cell::Cell;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 use windows::Win32::Foundation::COLORREF;
@@ -14,10 +13,6 @@ const SYS_COLOR_COUNT: usize = 31;
 
 static DARK_MODE: AtomicBool = AtomicBool::new(false);
 static DARK_BRUSHES: OnceLock<[usize; SYS_COLOR_COUNT]> = OnceLock::new();
-
-thread_local! {
-    static DARK_HOOKS_ALLOWED_ON_THREAD: Cell<bool> = const { Cell::new(false) };
-}
 
 /// Packs (r, g, b) into a Win32 `COLORREF` (0x00BBGGRR).
 pub(crate) const fn rgb(r: u8, g: u8, b: u8) -> u32 {
@@ -82,30 +77,6 @@ pub fn is_system_dark_mode() -> bool {
 #[must_use]
 pub fn is_dark_mode() -> bool {
     DARK_MODE.load(Ordering::Acquire)
-}
-
-/// Whitelists the current thread for process-wide dark mode hooks.
-///
-/// Only our own UI threads (such as the main window and address bar STA threads)
-/// call this function to opt in. Threads spawned by the Windows Shell (e.g., right-click
-/// "Properties" sheets) never call this and continue using native light rendering,
-/// preventing our dark overrides from polluting external Shell dialogs.
-pub fn enable_dark_hooks_for_current_thread() {
-    DARK_HOOKS_ALLOWED_ON_THREAD.with(|allowed| allowed.set(true));
-}
-
-/// Checks whether dark mode hooks should actually take effect on the current calling thread.
-///
-/// Acts as a two-way gate that returns `true` only when:
-/// 1. Dark mode is globally active in the system (`is_dark_mode()`).
-/// 2. The calling thread was explicitly whitelisted via [`enable_dark_hooks_for_current_thread`].
-///
-/// Every detoured GDI/User32 painting hook (`GetSysColor`, `DrawEdge`, `DrawFrameControl`, etc.)
-/// queries this first to strictly isolate dark theme overrides to our own windows without
-/// polluting external Shell dialogs.
-#[must_use]
-pub fn is_dark_mode_for_current_thread() -> bool {
-    is_dark_mode() && DARK_HOOKS_ALLOWED_ON_THREAD.with(Cell::get)
 }
 
 /// Returns the Classic Dark `COLORREF` value for a Win32 `COLOR_*` index, if valid.
