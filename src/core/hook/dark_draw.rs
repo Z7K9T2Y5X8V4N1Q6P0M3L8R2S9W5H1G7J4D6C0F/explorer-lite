@@ -23,8 +23,8 @@ use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindow
 use windows::Win32::UI::WindowsAndMessaging::{
     GCLP_HBRBACKGROUND, GWL_EXSTYLE, GetClassLongPtrW, GetClassNameW, GetClientRect,
     GetWindowLongW, GetWindowRect, PRF_NONCLIENT, WM_CTLCOLORBTN, WM_CTLCOLORDLG, WM_CTLCOLOREDIT,
-    WM_CTLCOLORSTATIC, WM_ERASEBKGND, WM_NCDESTROY, WM_NCPAINT, WM_PAINT, WM_PRINT,
-    WS_EX_CLIENTEDGE, WS_EX_STATICEDGE,
+    WM_CTLCOLORLISTBOX, WM_CTLCOLORSTATIC, WM_ERASEBKGND, WM_NCDESTROY, WM_NCPAINT, WM_PAINT,
+    WM_PRINT, WS_EX_CLIENTEDGE, WS_EX_STATICEDGE,
 };
 use windows::core::{BOOL, Result, s, w};
 
@@ -1286,7 +1286,7 @@ unsafe extern "system" fn hooked_def_window_proc_w(
 fn handle_dark_ctlcolor(msg: u32, wparam: WPARAM) -> Option<LRESULT> {
     // Pick (background, text) colors based on which control is asking:
     let (bg_idx, fg_idx) = match msg {
-        WM_CTLCOLOREDIT => (COLOR_WINDOW.0, COLOR_WINDOWTEXT.0), // edit boxes (pure black bg)
+        WM_CTLCOLOREDIT | WM_CTLCOLORLISTBOX => (COLOR_WINDOW.0, COLOR_WINDOWTEXT.0), // edit boxes & dropdown listboxes (pure black bg)
         WM_CTLCOLORDLG | WM_CTLCOLORSTATIC => (COLOR_BTNFACE.0, COLOR_WINDOWTEXT.0), // dialog bg & labels
         WM_CTLCOLORBTN => (COLOR_BTNFACE.0, COLOR_BTNTEXT.0), // buttons / checkboxes / radios
         _ => return None, // not a WM_CTLCOLOR* message we handle -> let Windows handle it
