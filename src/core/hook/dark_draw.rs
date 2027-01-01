@@ -14,10 +14,11 @@ use windows::Win32::Graphics::Gdi::{
     COLOR_WINDOWFRAME, COLOR_WINDOWTEXT, DFC_BUTTON, DFC_SCROLL, DFC_TYPE, DFCS_ADJUSTRECT,
     DFCS_BUTTONPUSH, DFCS_CHECKED, DFCS_FLAT, DFCS_INACTIVE, DFCS_MONO, DFCS_PUSHED,
     DFCS_SCROLLCOMBOBOX, DFCS_SCROLLDOWN, DFCS_SCROLLLEFT, DFCS_SCROLLRIGHT, DFCS_SCROLLSIZEGRIP,
-    DFCS_SCROLLSIZEGRIPRIGHT, DFCS_SCROLLUP, DFCS_STATE, DRAW_EDGE_FLAGS, DRAWEDGE_FLAGS, ERROR,
-    FillRect, GDI_REGION_TYPE, GetBkColor, GetBkMode, GetClipBox, GetCurrentObject, GetObjectW,
-    GetTextColor, GetWindowDC, HBRUSH, HDC, LOGBRUSH, OBJ_BITMAP, OPAQUE, PATINVERT, PatBlt,
-    ReleaseDC, SelectObject, SetBkColor, SetTextColor, WindowFromDC,
+    DFCS_SCROLLSIZEGRIPRIGHT, DFCS_SCROLLUP, DFCS_STATE, DRAW_EDGE_FLAGS, DRAWEDGE_FLAGS,
+    DT_CALCRECT, ERROR, FillRect, GDI_REGION_TYPE, GetBkColor, GetBkMode, GetClipBox,
+    GetCurrentObject, GetObjectW, GetPixel, GetTextColor, GetWindowDC, HBRUSH, HDC, LOGBRUSH,
+    OBJ_BITMAP, OPAQUE, PATINVERT, PatBlt, ReleaseDC, SelectObject, SetBkColor, SetTextColor,
+    TRANSPARENT, WindowFromDC,
 };
 use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -48,6 +49,13 @@ type FnFillRect = unsafe extern "system" fn(hdc: HDC, lprc: *const RECT, hbr: HB
 type FnInvertRect = unsafe extern "system" fn(hdc: HDC, lprc: *const RECT) -> BOOL;
 type FnDefWindowProcW =
     unsafe extern "system" fn(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT;
+type FnDrawTextW = unsafe extern "system" fn(
+    hdc: HDC,
+    lpch_text: *const u16,
+    cch_text: i32,
+    lprc: *mut RECT,
+    format: u32,
+) -> i32;
 type FnExtTextOutW = unsafe extern "system" fn(
     hdc: HDC,
     x: i32,
@@ -70,6 +78,7 @@ static HOOK_DRAW_FRAME_CONTROL: OnceLock<RawDetour> = OnceLock::new();
 static HOOK_FILL_RECT: OnceLock<RawDetour> = OnceLock::new();
 static HOOK_INVERT_RECT: OnceLock<RawDetour> = OnceLock::new();
 static HOOK_DEF_WINDOW_PROC_W: OnceLock<RawDetour> = OnceLock::new();
+static HOOK_DRAW_TEXT_W: OnceLock<RawDetour> = OnceLock::new();
 static HOOK_EXT_TEXT_OUT_W: OnceLock<RawDetour> = OnceLock::new();
 static HOOK_DEF_DLG_PROC_W: OnceLock<RawDetour> = OnceLock::new();
 
@@ -127,6 +136,12 @@ pub(super) fn install() -> Result<()> {
         s!("DefWindowProcW"),
         hooked_def_window_proc_w as *const (),
         &HOOK_DEF_WINDOW_PROC_W,
+    )?;
+    install_detour(
+        w!("user32.dll"),
+        s!("DrawTextW"),
+        hooked_draw_text_w as *const (),
+        &HOOK_DRAW_TEXT_W,
     )?;
     install_detour(
         w!("gdi32.dll"),
@@ -1317,6 +1332,104 @@ fn handle_dark_ctlcolor(msg: u32, wparam: WPARAM) -> Option<LRESULT> {
         }
     }
     Some(LRESULT(brush.0 as isize))
+}
+
+/// Intercepts `user32!DrawTextW` in dark mode so light `COLOR_WINDOWTEXT` text drawn
+/// transparently onto any hardcoded bright offscreen banner (such as the Shell copy-progress
+/// header gradient, though it is not hardcoded to that dialog) switches to black for readability.
+///
+/// # Flow
+///
+/// ```text
+/// hooked_draw_text_w(hdc, ..., lprc, format)
+/// │
+/// ├── 1. Guard checks (skip straight to original if any fails):
+/// │    ├── Dark mode on, valid `hdc` & `lprc`
+/// │    ├── `(format & DT_CALCRECT.0) == 0` -> no `DT_CALCRECT` means really drawing (with it, only measuring)
+/// │    ├── `GetBkMode == TRANSPARENT`      -> text is overlaid directly on a background
+/// │    ├── `WindowFromDC(hdc).is_null()`   -> offscreen memory bitmap in RAM (e.g. copy banner gradient;
+/// │    │                                      fast & accurate GetPixel, no slow window-DC readback or
+/// │    │                                      occlusion/clipping issues, and leaves normal window text untouched)
+/// │    └── `fg == dark COLOR_WINDOWTEXT`   -> about to draw light-colored text
+/// │        (`DrawTextW` has no color param — `fg` comes from `GetTextColor(hdc)`; `COLORREF` is `0xXXBBGGRR`,
+/// │         so `& 0x00FF_FFFF` strips any high-byte palette flag and compares pure BGR)
+/// │
+/// ├── 2. Sample background pixel:
+/// │    └── `GetPixel(hdc, rc.left, mid_y)` -> peek at the background right behind the text
+/// │
+/// └── 3. `is_bright_bg(pixel)`?
+///      ├── true  (bright bg, luminance > 180) -> swap text color to black -> original(...) -> restore `fg`
+///      └── false (dark bg / invalid pixel)    -> call original(...) untouched
+/// ```
+unsafe extern "system" fn hooked_draw_text_w(
+    hdc: HDC,
+    lpch_text: *const u16,
+    cch_text: i32,
+    lprc: *mut RECT,
+    format: u32,
+) -> i32 {
+    let Some(detour) = HOOK_DRAW_TEXT_W.get() else {
+        return 0;
+    };
+    let original: FnDrawTextW = unsafe { std::mem::transmute(detour.trampoline()) };
+
+    if theme::is_dark_mode()
+        && !hdc.is_invalid()
+        && !lprc.is_null()
+        && (format & DT_CALCRECT.0) == 0
+        && unsafe { GetBkMode(hdc) } == TRANSPARENT.0 as i32
+        && unsafe { WindowFromDC(hdc) }.0.is_null()
+        && let Some(dark_fg) = theme::dark_sys_color(COLOR_WINDOWTEXT.0)
+    {
+        let fg = unsafe { GetTextColor(hdc) };
+        if (fg.0 & 0x00FF_FFFF) == dark_fg {
+            let rc = unsafe { *lprc };
+            // Sample at `(rc.left, sample_y)` (left edge, vertical midpoint in canvas coords).
+            // Example (copy-progress header gradient banner):
+            //   ┌───────────────────────────┐   y = 0
+            //   │  above (e.g. height 100)  │
+            //   └─┬───────────────────────┬─┘   e.g. rc.top = 100
+            //     │                       │
+            //   20*  text rect            │40   sample_y = 100 + 40 / 2 = 120
+            //     │                       │
+            //     └───────────────────────┘     e.g. rc.bottom = 140
+            //     ^ rc.left
+            // Here `140 - 100 = 40` is the text rect's height, and `40 / 2 = 20` is only its
+            // relative half-height. Because `GetPixel` takes an absolute Y coordinate on the
+            // canvas, we add `rc.top` (`100`) to get `120`, hitting the text rect's true midpoint.
+            let sample_y = rc.top + (rc.bottom - rc.top) / 2;
+            let pixel = unsafe { GetPixel(hdc, rc.left, sample_y) };
+            if is_bright_bg(pixel.0) {
+                // Swap -> draw -> restore (same pattern as `hooked_ext_text_out_w` below).
+                unsafe { SetTextColor(hdc, COLORREF(theme::rgb(0x00, 0x00, 0x00))) };
+                let res = unsafe { original(hdc, lpch_text, cch_text, lprc, format) };
+                unsafe { SetTextColor(hdc, fg) };
+
+                return res;
+            }
+        }
+    }
+
+    unsafe { original(hdc, lpch_text, cch_text, lprc, format) }
+}
+
+/// Returns `true` when `pixel` (a GDI `COLORREF`) is valid and bright enough that light
+/// dark-mode text (`COLOR_WINDOWTEXT`) would be hard to read on top of it.
+fn is_bright_bg(pixel: u32) -> bool {
+    const CLR_INVALID: u32 = 0xFFFF_FFFF;
+    if pixel == CLR_INVALID {
+        return false;
+    }
+
+    let r = pixel & 0xFF;
+    let g = (pixel >> 8) & 0xFF;
+    let b = (pixel >> 16) & 0xFF;
+    // ITU-R BT.601 perceived luminance (0 = black, 255 = white).
+    // Human eyes are most sensitive to green (58.7%), then red (29.9%), and least to blue (11.4%);
+    // scaling by 299 / 587 / 114 and dividing by 1000 keeps it integer-only (299 + 587 + 114 = 1000).
+    // `> 180` (~70% brightness) flags light backgrounds (e.g. pale blue banner, white) so the
+    // caller switches light text to black; darker backgrounds keep the light text as-is.
+    (r * 299 + g * 587 + b * 114) / 1000 > 180
 }
 
 /// Intercepts `gdi32!ExtTextOutW` in dark mode to catch text drawn with GDI's
