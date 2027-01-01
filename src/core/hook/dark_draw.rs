@@ -1133,39 +1133,57 @@ fn paint_dark_border(hwnd: HWND, hdc: HDC) {
 }
 
 /// Overpaints non-client `WS_EX_STATICEDGE` (`msctls_progress32` address bars) and
-/// `WS_EX_CLIENTEDGE` (`Edit` controls) frames in dark mode after `DefWindowProcW(WM_NCPAINT)`.
+/// `WS_EX_CLIENTEDGE` (`Edit`, `SysListView32`, `ListBox`, `SysTreeView32`) frames in dark mode
+/// after `DefWindowProcW(WM_NCPAINT)`.
 ///
 /// Win32's `win32k` paints these edges with kernel light-mode `gpsi` brushes (`#A0A0A0` / `#FFFFFF`),
 /// bypassing user-mode `GetSysColor` / `DrawEdge` hooks. Overpainting after `original(...)`
-/// preserves any other non-client chrome (such as scrollbars on multi-line `Edit` controls).
+/// preserves any other non-client chrome (such as scrollbars on multi-line `Edit` or list views).
 fn paint_dark_nc_edge(hwnd: HWND) {
     let ex_style = unsafe { GetWindowLongW(hwnd, GWL_EXSTYLE) } as u32;
+    let has_static = (ex_style & WS_EX_STATICEDGE.0) != 0;
+    let has_client = (ex_style & WS_EX_CLIENTEDGE.0) != 0;
+    // Only handle controls that have *either* a 1px edge (`STATICEDGE`) or a 2px edge
+    // (`CLIENTEDGE`) — skip if it has neither, or if both are somehow set at once.
+    // Otherwise, Windows stacks both into a 3px border, and our 1px/2px overpaint
+    // would leave an ugly uncovered inner edge.
+    if (!has_static && !has_client) || (has_static && has_client) {
+        return;
+    }
+
+    let mut cls = [0u16; 32];
+    let len = unsafe { GetClassNameW(hwnd, &mut cls) } as usize;
+    if len == 0 {
+        return;
+    }
+    let name = &cls[..len];
 
     // Address bar (`msctls_progress32`) uses a 1px sunken `WS_EX_STATICEDGE` frame.
-    let edge = if (ex_style & WS_EX_STATICEDGE.0) != 0 && (ex_style & WS_EX_CLIENTEDGE.0) == 0 {
-        let mut cls = [0u16; 32];
-        let len = unsafe { GetClassNameW(hwnd, &mut cls) } as usize;
+    let edge = if has_static {
         let progress_cls = w!("msctls_progress32");
-        if len == 0 || &cls[..len] != unsafe { progress_cls.as_wide() } {
+        if name != unsafe { progress_cls.as_wide() } {
             return;
         }
-
         BDR_SUNKENOUTER
     }
-    // Text boxes (`Edit`) use a 2px sunken `WS_EX_CLIENTEDGE` frame (outer + inner rings).
-    else if (ex_style & WS_EX_CLIENTEDGE.0) != 0 && (ex_style & WS_EX_STATICEDGE.0) == 0 {
-        let mut cls = [0u16; 16];
-        let len = unsafe { GetClassNameW(hwnd, &mut cls) } as usize;
+    // Common sunken controls use a 2px `WS_EX_CLIENTEDGE` frame (outer + inner rings).
+    else {
         let edit_cls = w!("Edit");
-        if len == 0 || &cls[..len] != unsafe { edit_cls.as_wide() } {
+        let listview_cls = w!("SysListView32");
+        let listbox_cls = w!("ListBox");
+        let treeview_cls = w!("SysTreeView32");
+        if name == unsafe { edit_cls.as_wide() }
+            || name == unsafe { listview_cls.as_wide() }
+            || name == unsafe { listbox_cls.as_wide() }
+            || name == unsafe { treeview_cls.as_wide() }
+        {
+            BDR_SUNKENOUTER | BDR_SUNKENINNER
+        }
+        // Skip `WS_EX_CLIENTEDGE` controls other than `Edit`, `SysListView32`, `ListBox`,
+        // or `SysTreeView32`.
+        else {
             return;
         }
-
-        BDR_SUNKENOUTER | BDR_SUNKENINNER
-    }
-    // Skip controls without a single matching edge style (or combining both).
-    else {
-        return;
     };
 
     let mut rect = RECT::default();
