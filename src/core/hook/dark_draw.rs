@@ -12,7 +12,7 @@ use windows::Win32::Graphics::Gdi::{
     BF_TOP, BITMAP, BS_PATTERN, COLOR_3DDKSHADOW, COLOR_3DLIGHT, COLOR_BTNFACE, COLOR_BTNHIGHLIGHT,
     COLOR_BTNSHADOW, COLOR_BTNTEXT, COLOR_GRAYTEXT, COLOR_SCROLLBAR, COLOR_WINDOW,
     COLOR_WINDOWFRAME, COLOR_WINDOWTEXT, DFC_BUTTON, DFC_SCROLL, DFC_TYPE, DFCS_ADJUSTRECT,
-    DFCS_BUTTONPUSH, DFCS_CHECKED, DFCS_FLAT, DFCS_HOT, DFCS_INACTIVE, DFCS_MONO, DFCS_PUSHED,
+    DFCS_BUTTONPUSH, DFCS_CHECKED, DFCS_FLAT, DFCS_INACTIVE, DFCS_MONO, DFCS_PUSHED,
     DFCS_SCROLLCOMBOBOX, DFCS_SCROLLDOWN, DFCS_SCROLLLEFT, DFCS_SCROLLRIGHT, DFCS_SCROLLSIZEGRIP,
     DFCS_SCROLLSIZEGRIPRIGHT, DFCS_SCROLLUP, DFCS_STATE, DRAW_EDGE_FLAGS, DRAWEDGE_FLAGS, ERROR,
     FillRect, GDI_REGION_TYPE, GetBkColor, GetBkMode, GetClipBox, GetCurrentObject, GetObjectW,
@@ -652,8 +652,10 @@ fn draw_dark_edge(hdc: HDC, rc: &mut RECT, edge: DRAWEDGE_FLAGS, flags: DRAW_EDG
 /// Draws a dark-mode 3D button base (border + background fill).
 ///
 /// - Border: sunken if pressed/checked, raised otherwise (via `draw_dark_edge`).
-/// - Body: slightly brighter gray (`COLOR_3DLIGHT`) on hover (`DFCS_HOT` while unpressed),
-///   or default pure dark (`COLOR_BTNFACE`).
+/// - Body: always filled with `COLOR_BTNFACE` to match `WM_CTLCOLORBTN` text backgrounds.
+///   `user32` still passes `DFCS_HOT` into `DrawFrameControl` (even when not hovered, as part
+///   of its unified hot-tracking/themed state), while native Classic rendering ignores it;
+///   brightening the face on `DFCS_HOT` here would mismatch the `COLOR_BTNFACE` text background.
 fn draw_dark_button_face(hdc: HDC, rc: &mut RECT, u_state: DFCS_STATE) {
     let pressed: bool = (u_state & (DFCS_PUSHED | DFCS_CHECKED)).0 != 0;
     let edge = if pressed {
@@ -674,14 +676,9 @@ fn draw_dark_button_face(hdc: HDC, rc: &mut RECT, u_state: DFCS_STATE) {
     }
     draw_dark_edge(hdc, rc, edge, flags);
 
-    let fill_color = if !pressed && (u_state & DFCS_HOT).0 != 0 {
-        COLOR_3DLIGHT.0
-    } else {
-        COLOR_BTNFACE.0
-    };
     if rc.left < rc.right
         && rc.top < rc.bottom
-        && let Some(brush) = theme::dark_sys_color_brush(fill_color)
+        && let Some(brush) = theme::dark_sys_color_brush(COLOR_BTNFACE.0)
     {
         unsafe { FillRect(hdc, &raw const *rc, brush) };
     }
