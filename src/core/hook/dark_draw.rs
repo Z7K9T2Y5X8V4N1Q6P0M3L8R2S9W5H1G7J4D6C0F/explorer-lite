@@ -21,11 +21,10 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::{
-    GCLP_HBRBACKGROUND, GWL_EXSTYLE, GWL_STYLE, GetClassLongPtrW, GetClassNameW, GetClientRect,
+    GCLP_HBRBACKGROUND, GWL_EXSTYLE, GetClassLongPtrW, GetClassNameW, GetClientRect,
     GetWindowLongW, GetWindowRect, PRF_NONCLIENT, WM_CTLCOLORBTN, WM_CTLCOLORDLG, WM_CTLCOLOREDIT,
-    WM_CTLCOLORSTATIC, WM_ERASEBKGND, WM_NCDESTROY, WM_NCPAINT, WM_PAINT, WM_PRINT, WS_BORDER,
-    WS_CAPTION, WS_EX_CLIENTEDGE, WS_EX_DLGMODALFRAME, WS_EX_STATICEDGE, WS_EX_WINDOWEDGE,
-    WS_HSCROLL, WS_THICKFRAME, WS_VSCROLL,
+    WM_CTLCOLORSTATIC, WM_ERASEBKGND, WM_NCDESTROY, WM_NCPAINT, WM_PAINT, WM_PRINT,
+    WS_EX_CLIENTEDGE, WS_EX_STATICEDGE,
 };
 use windows::core::{BOOL, Result, s, w};
 
@@ -1136,54 +1135,57 @@ fn paint_dark_border(hwnd: HWND, hdc: HDC) {
     }
 }
 
-/// Paints the non-client `WS_EX_STATICEDGE` frame of `msctls_progress32` address bars in dark mode.
+/// Overpaints non-client `WS_EX_STATICEDGE` (`msctls_progress32` address bars) and
+/// `WS_EX_CLIENTEDGE` (`Edit` controls) frames in dark mode after `DefWindowProcW(WM_NCPAINT)`.
 ///
-/// Win32's `win32k` paints `WS_EX_STATICEDGE` during `DefWindowProcW(WM_NCPAINT)` with kernel
-/// light-mode `gpsi` brushes (`#A0A0A0` top/left, `#FFFFFF` bottom/right), bypassing user-mode
-/// `GetSysColor` / `DrawEdge` hooks. Handling it here covers both the embedded main address bar
-/// and Shell file dialogs spawned on whitelisted threads (e.g., "Save search").
-fn paint_dark_static_edge(hwnd: HWND) -> Option<LRESULT> {
-    // Defensive guard: returning `Some(LRESULT(0))` skips `DefWindowProcW(WM_NCPAINT)` completely.
-    // Explorer's normal address bar `msctls_progress32` never carries `WS_CAPTION` (title bar),
-    // `WS_THICKFRAME` (resize border), `WS_HSCROLL`/`WS_VSCROLL` (scrollbars), or `WS_EX_DLGMODALFRAME`,
-    // so these checks simply bail out if an unexpected control ever combines them with `WS_EX_STATICEDGE`.
-    const OTHER_NC_STYLE: u32 =
-        WS_BORDER.0 | WS_CAPTION.0 | WS_THICKFRAME.0 | WS_HSCROLL.0 | WS_VSCROLL.0;
-    const OTHER_NC_EX_STYLE: u32 = WS_EX_CLIENTEDGE.0 | WS_EX_DLGMODALFRAME.0 | WS_EX_WINDOWEDGE.0;
-
+/// Win32's `win32k` paints these edges with kernel light-mode `gpsi` brushes (`#A0A0A0` / `#FFFFFF`),
+/// bypassing user-mode `GetSysColor` / `DrawEdge` hooks. Overpainting after `original(...)`
+/// preserves any other non-client chrome (such as scrollbars on multi-line `Edit` controls).
+fn paint_dark_nc_edge(hwnd: HWND) {
     let ex_style = unsafe { GetWindowLongW(hwnd, GWL_EXSTYLE) } as u32;
-    let style = unsafe { GetWindowLongW(hwnd, GWL_STYLE) } as u32;
 
-    if (ex_style & WS_EX_STATICEDGE.0) == 0
-        || (ex_style & OTHER_NC_EX_STYLE) != 0
-        || (style & OTHER_NC_STYLE) != 0
-    {
-        return None;
-    }
+    // Address bar (`msctls_progress32`) uses a 1px sunken `WS_EX_STATICEDGE` frame.
+    let edge = if (ex_style & WS_EX_STATICEDGE.0) != 0 && (ex_style & WS_EX_CLIENTEDGE.0) == 0 {
+        let mut cls = [0u16; 32];
+        let len = unsafe { GetClassNameW(hwnd, &mut cls) } as usize;
+        let progress_cls = w!("msctls_progress32");
+        if len == 0 || &cls[..len] != unsafe { progress_cls.as_wide() } {
+            return;
+        }
 
-    let mut cls = [0u16; 32];
-    let len = unsafe { GetClassNameW(hwnd, &mut cls) } as usize;
-    let progress_cls = w!("msctls_progress32");
-    if len == 0 || &cls[..len] != unsafe { progress_cls.as_wide() } {
-        return None;
+        BDR_SUNKENOUTER
     }
+    // Text boxes (`Edit`) use a 2px sunken `WS_EX_CLIENTEDGE` frame (outer + inner rings).
+    else if (ex_style & WS_EX_CLIENTEDGE.0) != 0 && (ex_style & WS_EX_STATICEDGE.0) == 0 {
+        let mut cls = [0u16; 16];
+        let len = unsafe { GetClassNameW(hwnd, &mut cls) } as usize;
+        let edit_cls = w!("Edit");
+        if len == 0 || &cls[..len] != unsafe { edit_cls.as_wide() } {
+            return;
+        }
+
+        BDR_SUNKENOUTER | BDR_SUNKENINNER
+    }
+    // Skip controls without a single matching edge style (or combining both).
+    else {
+        return;
+    };
 
     let mut rect = RECT::default();
     if unsafe { GetWindowRect(hwnd, &raw mut rect) }.is_err() {
-        return None;
+        return;
     }
 
-    let dc = WindowDcGuard::acquire(hwnd)?;
+    let Some(dc) = WindowDcGuard::acquire(hwnd) else {
+        return;
+    };
     let mut border_rect = RECT {
         left: 0,
         top: 0,
         right: rect.right - rect.left,
         bottom: rect.bottom - rect.top,
     };
-    // Call `draw_dark_edge` directly instead of `DrawEdge` for `#32770` file dialog address bars.
-    draw_dark_edge(dc.hdc, &mut border_rect, BDR_SUNKENOUTER, BF_RECT);
-
-    Some(LRESULT(0))
+    draw_dark_edge(dc.hdc, &mut border_rect, edge, BF_RECT);
 }
 
 /// Intercepts `user32!DefDlgProcW` (the default fallback handler for `#32770`
@@ -1225,7 +1227,8 @@ unsafe extern "system" fn hooked_def_dlg_proc_w(
 /// - `WM_CTLCOLOR*`  — e.g., plain `Edit` boxes, `Static` labels, or `Button`
 ///   controls inside a regular container window (otherwise white background).
 /// - `WM_NCPAINT`    — e.g., the 1px `WS_EX_STATICEDGE` frame around the
-///   `msctls_progress32` address bar (otherwise drawn `#A0A0A0` / `#FFFFFF`).
+///   `msctls_progress32` address bar (otherwise drawn `#A0A0A0` / `#FFFFFF`),
+///   and the 2px `WS_EX_CLIENTEDGE` frame around `Edit` controls.
 unsafe extern "system" fn hooked_def_window_proc_w(
     hwnd: HWND,
     msg: u32,
@@ -1251,20 +1254,18 @@ unsafe extern "system" fn hooked_def_window_proc_w(
         return result;
     }
 
-    // 3. Address bar outer border:
-    // `win32k` paints `WS_EX_STATICEDGE` in `DefWindowProcW(WM_NCPAINT)` with hardcoded light
-    // `gpsi` brushes (`#A0A0A0` / `#FFFFFF`). Repaint the 1px sunken frame ourselves so
-    // `msctls_progress32` address bars stay dark (including in `#32770` dialogs like "Save search").
-    if msg == WM_NCPAINT
-        && theme::is_dark_mode()
-        && let Some(result) = paint_dark_static_edge(hwnd)
-    {
-        return result;
-    }
-
+    // 3. Address bar & edit control outer borders:
+    // `win32k` paints `WS_EX_STATICEDGE` / `WS_EX_CLIENTEDGE` in `DefWindowProcW(WM_NCPAINT)` with
+    // hardcoded light `gpsi` brushes (`#A0A0A0` / `#FFFFFF`). Repaint the 1px sunken frame ourselves
+    // so `msctls_progress32` address bars stay dark (including in `#32770` dialogs like "Save search"),
+    // and repaint the 2px sunken frame for `Edit` controls.
     if let Some(detour) = HOOK_DEF_WINDOW_PROC_W.get() {
         let original: FnDefWindowProcW = unsafe { std::mem::transmute(detour.trampoline()) };
-        return unsafe { original(hwnd, msg, wparam, lparam) };
+        let res = unsafe { original(hwnd, msg, wparam, lparam) };
+        if msg == WM_NCPAINT && theme::is_dark_mode() {
+            paint_dark_nc_edge(hwnd);
+        }
+        return res;
     }
 
     LRESULT(0)
