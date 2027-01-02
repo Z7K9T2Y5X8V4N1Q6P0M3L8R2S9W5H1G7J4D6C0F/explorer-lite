@@ -249,7 +249,7 @@ fn load_saved_placement() -> Option<InitialPlacement> {
 /// │    └── Fail -> return `rect` untouched.
 /// │
 /// ├── 3. Compute the max allowed `(left, top)` origin (`max_x`, `max_y`):
-/// │    (Example: 1920 × 1080 monitor minus 40px bottom taskbar -> `rcWork` is `0..1920` × `0..1040`;
+/// │    (Example: 1920 x 1080 monitor minus 40px bottom taskbar -> `rcWork` is `0..1920` x `0..1040`;
 /// │     window size is `width = 1000`, `height = 600`.)
 /// │    ├── `max_x = (work.right - width).max(work.left)`   (e.g. `1920 - 1000 = 920`)
 /// │    └── `max_y = (work.bottom - height).max(work.top)`  (e.g. `1040 - 600 = 440`)

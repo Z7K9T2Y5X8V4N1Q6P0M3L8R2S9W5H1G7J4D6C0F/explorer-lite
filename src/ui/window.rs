@@ -4,6 +4,9 @@ use crate::core::theme;
 use crate::ui::dpi::{BASE_DPI, window_dpi};
 use std::cell::Cell;
 use windows::Win32::Foundation::{FALSE, HINSTANCE, HWND, LPARAM, LRESULT, RECT, TRUE, WPARAM};
+use windows::Win32::Globalization::{
+    GetLocaleInfoW, GetUserDefaultUILanguage, LOCALE_IREADINGLAYOUT,
+};
 use windows::Win32::Graphics::Dwm::{DWMWA_CLOAK, DwmFlush, DwmSetWindowAttribute};
 use windows::Win32::Graphics::Gdi::{
     COLOR_BTNFACE, FillRect, HBRUSH, HDC, RDW_ALLCHILDREN, RDW_ERASE, RDW_FRAME, RDW_INVALIDATE,
@@ -19,7 +22,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SetForegroundWindow, SetWindowLongPtrW, ShowWindow, TranslateMessage, WA_INACTIVE, WM_ACTIVATE,
     WM_APP, WM_CLOSE, WM_CREATE, WM_DESTROY, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_NCDESTROY,
     WM_SETTINGCHANGE, WM_SIZE, WM_SYSCOLORCHANGE, WM_THEMECHANGED, WM_TIMER, WNDCLASSEXW,
-    WS_CLIPCHILDREN, WS_EX_APPWINDOW, WS_EX_WINDOWEDGE, WS_OVERLAPPEDWINDOW,
+    WS_CLIPCHILDREN, WS_EX_APPWINDOW, WS_EX_LAYOUTRTL, WS_EX_WINDOWEDGE, WS_OVERLAPPEDWINDOW,
 };
 use windows::core::{BOOL, PCWSTR, Result, w};
 
@@ -108,7 +111,11 @@ impl<H: WindowHandler + 'static> MainWindow<H> {
         }
 
         let style = WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN;
-        let ex_style = WS_EX_APPWINDOW | WS_EX_WINDOWEDGE;
+        let mut ex_style = WS_EX_APPWINDOW | WS_EX_WINDOWEDGE;
+        if is_ui_rtl() {
+            // Mirror the main window and its Shell children on RTL UI languages (e.g., Arabic, Hebrew).
+            ex_style |= WS_EX_LAYOUTRTL;
+        }
 
         // Pin the handler on the heap so its memory address stays stable, then pass its
         // raw pointer to CreateWindowExW via lpCreateParams. It will be picked up inside
@@ -339,6 +346,23 @@ impl<H: WindowHandler> Drop for MainWindow<H> {
             }
         }
     }
+}
+
+/// Returns `true` when the user's Windows UI language uses right-to-left reading layout
+/// (e.g., Arabic, Hebrew, Persian, Urdu).
+fn is_ui_rtl() -> bool {
+    let lang_id = unsafe { GetUserDefaultUILanguage() };
+    let mut buf = [0u16; 8];
+    // `LOCALE_IREADINGLAYOUT`: 0 = LTR, 1 = RTL, 2 = vertical RTL, 3 = vertical LTR.
+    // Without `LOCALE_RETURN_NUMBER`, `GetLocaleInfoW` writes a NUL-terminated UTF-16 string
+    // into `buf` and returns the number of `u16` chars written (including the trailing `\0`):
+    // - Success (RTL, e.g. Arabic): `buf` = ['1', '\0', ...] -> `len = 2`
+    // - Success (LTR, e.g. English/Chinese): `buf` = ['0', '\0', ...] -> `len = 2`
+    // - Failure: nothing written -> `len = 0`
+    let len = unsafe { GetLocaleInfoW(u32::from(lang_id), LOCALE_IREADINGLAYOUT, Some(&mut buf)) };
+    // `len >= 2` ensures the call succeeded and wrote at least 1 digit + `\0`;
+    // `buf[0] == b'1' as u16` checks that the digit is `'1'` (horizontal RTL).
+    len >= 2 && buf[0] == b'1' as u16
 }
 
 /// Returns `true` if `WM_SETTINGCHANGE` indicates a system dark/light theme switch (`ImmersiveColorSet`).

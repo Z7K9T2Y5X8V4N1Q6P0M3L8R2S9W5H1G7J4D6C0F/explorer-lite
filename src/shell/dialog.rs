@@ -520,6 +520,7 @@ struct SubclassState {
     address_band_subclassed: bool,
     rebar_subclassed: bool,
     last_rgn_height: i32,
+    last_rgn_width: i32,
 }
 
 impl SubclassState {
@@ -629,15 +630,39 @@ impl SubclassState {
     }
 }
 
+/// Clips `dlg_hwnd` down to its top `ReBarWindow32` address bar and hides/freezes all other controls.
+///
+/// # Call Sites
+/// All callers run on the `"address-bar-sta"` thread inside `dlg_subclass_proc`:
+/// 1. `WM_WINDOWPOSCHANGED` — dialog attach/show, any size/position/Z-order change, or when
+///    the main window width changes:
+///    `WM_SIZE -> layout() -> AddressBar::resize(width) -> WM_APP_RESIZE -> MoveWindow(0, 0, 0, 0) -> WM_WINDOWPOSCHANGED`.
+/// 2. `WM_NOTIFY` (`RBN_HEIGHTCHANGE`) — when `ReBarWindow32` changes height (e.g., DPI or
+///    toolbar layout changes).
+/// 3. `WM_APP_SET_FOLDER` (`handle_set_folder`) — called directly in the `else` branch right
+///    after `IFileDialog::SetFolder` succeeds.
+/// 4. `WM_APP_ISOLATE` — deferred (to avoid reentrancy) from:
+///    - `DialogEvents::OnFolderChange` (after switching folders, excluding the first attach), and
+///    - `frozen_child_proc` (when the dialog tries to show one of the hidden extra controls again).
 fn isolate_rebar_only(dlg_hwnd: HWND, state: &mut SubclassState) {
+    // 1. Measure the address bar height and dialog outer width (clamped to >= 0).
     let bar_height = state.rebar_height(dlg_hwnd);
+    let mut dlg_rc = RECT::default();
+    let dlg_width = if unsafe { GetWindowRect(dlg_hwnd, &raw mut dlg_rc) }.is_ok() {
+        (dlg_rc.right - dlg_rc.left).max(0)
+    } else {
+        0
+    };
 
-    // Only update the clip region when the ReBar height actually changes.
-    if bar_height > 0 && bar_height != state.last_rgn_height {
+    // 2. Skip if either dimension isn't valid yet; otherwise recreate the clip region
+    //    whenever height or width changes so only the top address bar stays visible.
+    if bar_height > 0
+        && dlg_width > 0
+        && (bar_height != state.last_rgn_height || dlg_width != state.last_rgn_width)
+    {
         state.last_rgn_height = bar_height;
-        // Use i16::MAX (32,767px) as width so horizontal resizes don't need a new region,
-        // as this value is wide enough to cover any realistic screen or window width.
-        let rgn = unsafe { CreateRectRgn(0, 0, i16::MAX as i32, bar_height) };
+        state.last_rgn_width = dlg_width;
+        let rgn = unsafe { CreateRectRgn(0, 0, dlg_width, bar_height) };
         if !rgn.is_invalid() {
             // "After a successful call to SetWindowRgn, the system owns the region specified
             // by the region handle hRgn. ... In particular, do not delete this region handle."
@@ -650,10 +675,13 @@ fn isolate_rebar_only(dlg_hwnd: HWND, state: &mut SubclassState) {
         }
     }
 
+    // 3. Get the direct child container `top` that holds `ReBarWindow32`
+    //    (searches and saves it on the first call; returns the saved handle afterward).
     let Some((_, top)) = state.setup_address_bar(dlg_hwnd) else {
         return;
     };
 
+    // 4. Push `top` to the top of the Z-order.
     // Guard against ghost flickering from sibling bars (e.g., "Organize / View" CommandBar):
     // Because the entire dialog is aggressively clipped via `SetWindowRgn` down to only the
     // height of the address bar (~30-40px), navigating folders triggers the internal Shell
@@ -676,6 +704,9 @@ fn isolate_rebar_only(dlg_hwnd: HWND, state: &mut SubclassState) {
         )
     };
 
+    // 5. For every other direct child of `dlg_hwnd` (skipping `top`, which holds our address bar):
+    //    hide it, shrink its paint area to 0x0, and attach `frozen_child_proc` to block it from
+    //    coming back.
     let mut hid_any = false;
     let mut child = unsafe { GetWindow(dlg_hwnd, GW_CHILD).unwrap_or_default() };
     while !child.0.is_null() {
@@ -691,8 +722,8 @@ fn isolate_rebar_only(dlg_hwnd: HWND, state: &mut SubclassState) {
             // Even if the internal dialog attempts to force-show the control for a split frame,
             // an empty region physically prevents it from painting a single pixel over our ReBar.
             //
-            // If `GetWindowRgnBox` returns `NULLREGION`, this child has already been stripped to empty;
-            // skip recreating GDI regions redundantly.
+            // Skip if this child's paint area is already 0x0 (`NULLREGION`), so we don't keep
+            // creating and setting the same empty region on every call.
             let mut rgn_box = RECT::default();
             if unsafe { GetWindowRgnBox(child, &raw mut rgn_box) } != NULLREGION {
                 let empty_rgn = unsafe { CreateRectRgn(0, 0, 0, 0) };
@@ -716,6 +747,8 @@ fn isolate_rebar_only(dlg_hwnd: HWND, state: &mut SubclassState) {
         child = unsafe { GetWindow(child, GW_HWNDNEXT).unwrap_or_default() };
     }
 
+    // 6. If step 5 just hid a sibling that was still visible, repaint the address bar (`top`)
+    //    to clear any leftover visual glitch. Skip otherwise to avoid unnecessary redraws.
     if hid_any {
         let _ = unsafe {
             RedrawWindow(
@@ -727,6 +760,8 @@ fn isolate_rebar_only(dlg_hwnd: HWND, state: &mut SubclassState) {
         };
     }
 
+    // 7. Recursively disable and subclass all controls outside `top` so Tab/Shift+Tab
+    //    cannot move keyboard focus onto hidden dialog controls.
     disable_controls_outside(dlg_hwnd, top);
 }
 
@@ -926,6 +961,7 @@ fn attach_dialog_to_host(events: &DialogEvents_Impl, dialog: &IFileDialog, dlg_h
         address_band_subclassed: false,
         rebar_subclassed: false,
         last_rgn_height: -1,
+        last_rgn_width: -1,
     }));
     if !unsafe {
         SetWindowSubclass(
@@ -1075,9 +1111,14 @@ unsafe extern "system" fn frozen_child_proc(
     _dw_ref_data: usize,
 ) -> LRESULT {
     match msg {
-        // Force-freeze all dialog child controls except the address bar (file list, bottom buttons, etc.):
-        // the dialog keeps trying to show and resize them when switching folders,
-        // so intercept them right here to keep them hidden forever.
+        // First line of defense: `IFileOpenDialog` doesn't know we hid everything below the
+        // address bar. By default, when switching folders, it still tries to show, move, or
+        // resize its own controls (file list, command bar, bottom buttons, etc.) as if it were
+        // a normal full file dialog. Intercept `WM_WINDOWPOSCHANGING` to stop that right here:
+        // - If `SWP_SHOWWINDOW` is set: post `WM_APP_ISOLATE` to `dlg_hwnd` (queued to run
+        //   afterward so we don't mutate layout mid-message) to sweep all extra controls again.
+        // - Always strip `SWP_SHOWWINDOW` and force `SWP_NOSIZE | SWP_NOMOVE | SWP_HIDEWINDOW`
+        //   so this control stays hidden and frozen.
         WM_WINDOWPOSCHANGING => {
             if let Some(wp) = unsafe { (lparam.0 as *mut WINDOWPOS).as_mut() } {
                 if (wp.flags.0 & SWP_SHOWWINDOW.0) != 0
@@ -1090,19 +1131,21 @@ unsafe extern "system" fn frozen_child_proc(
                 return LRESULT(0);
             }
         }
-        // Block direct `ShowWindow(hwnd, SW_SHOW)` calls.
-        // While `WM_WINDOWPOSCHANGING` blocks layout-driven shows, internal dialog code
-        // sometimes bypasses the layout manager and directly forces the control visible
-        // (e.g. on certain folder errors).
-        // If wparam != 0 (window is being shown), force it right back into hiding and consume it.
+        // Second line of defense: catch direct `ShowWindow(hwnd, SW_SHOW)` calls.
+        // For example, when you navigate to an inaccessible, missing, or broken folder,
+        // `IFileOpenDialog` may report an error and directly call `ShowWindow(child, SW_SHOW)`
+        // to pop a hidden prompt or button back onto the screen, bypassing `WM_WINDOWPOSCHANGING`.
+        // - `wparam != 0`: being shown -> hide it right back with `SW_HIDE` and swallow the message.
+        // - `wparam == 0`: being hidden (including our own `SW_HIDE`) -> ignore, avoiding recursion.
         WM_SHOWWINDOW if wparam.0 != 0 => {
             let _ = unsafe { ShowWindow(hwnd, SW_HIDE) };
             return LRESULT(0);
         }
-        // Block stealth attempts to make the control visible via `SetWindowLong(..., GWL_STYLE)`.
-        // Some internal Shell modules or 3rd-party shell extensions try to revive controls by
-        // directly modifying their window style flags rather than calling `ShowWindow`.
-        // We intercept `WM_STYLECHANGING` and strip `WS_VISIBLE` from `styleNew` before it takes effect.
+        // Third line of defense: block any unexpected attempt to turn `WS_VISIBLE` back on
+        // via `SetWindowLongW(..., GWL_STYLE, ...)` (rare, just a safety net alongside the two above).
+        // - `wparam == GWL_STYLE`: regular window style flags are being changed.
+        // - `ss.styleNew &= !WS_VISIBLE.0`: clear `WS_VISIBLE` before it takes effect,
+        //   while letting other style changes pass through normally.
         WM_STYLECHANGING if wparam.0 as i32 == GWL_STYLE.0 => {
             if let Some(ss) = unsafe { (lparam.0 as *mut STYLESTRUCT).as_mut() } {
                 ss.styleNew &= !WS_VISIBLE.0;
@@ -1171,7 +1214,32 @@ fn click_toolbar_button(state: &SubclassState, band_class: &str, index: usize) {
     }
 }
 
-/// Applies a pending folder change on the dialog STA thread and re-isolates the `ReBar`.
+/// Syncs the top address bar to the new folder opened in the main thread's file view (`IExplorerBrowser`).
+///
+/// # Why this helper function exists
+/// The address bar is an embedded `IFileOpenDialog` living on its own STA thread (`"address-bar-sta"`),
+/// so the main thread cannot call `SetFolder()` on it directly. Instead, the main thread drops the target
+/// folder into `pending_folder` and posts `WM_APP_SET_FOLDER` to wake this thread up and run it here.
+///
+/// # Why call `isolate_rebar_only()` right after `SetFolder()`
+/// Under the hood, `IFileOpenDialog` is still a full "Open File" dialog — we just forced everything
+/// below the top address bar to stay hidden. Calling `SetFolder()` doesn't know about that: it thinks
+/// it's a normal dialog and may re-layout, re-show, or re-enable its hidden parts (command bar, file
+/// list, OK/Cancel buttons). Calling `isolate_rebar_only()` right after re-clips, re-hides, and
+/// re-disables everything except the top address bar so nothing pops back up or steals focus.
+///
+/// ```text
+/// handle_set_folder(hwnd, state)
+/// │
+/// ├── 1. Grab & resolve `pending_folder` sent from the main thread
+/// │    └── Empty / resolve failed -> do nothing and return
+/// │
+/// └── 2. Call `state.dialog.SetFolder(&folder)` to update the address bar
+///      ├── Err -> clear `ignore_next_folder_echo = None` (since `OnFolderChange` won't fire on
+///      │          failure, leaving it set would wrongly swallow the user's next jump to this
+///      │          same folder) and log a warning
+///      └── Ok  -> call `isolate_rebar_only()` to hide/clip/disable extra controls again
+/// ```
 fn handle_set_folder(hwnd: HWND, state: &mut SubclassState) {
     let pending = state
         .pending_folder
